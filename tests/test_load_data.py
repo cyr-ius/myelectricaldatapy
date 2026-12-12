@@ -605,7 +605,7 @@ async def test_stats_are_cached(mock_enedis: Mock, session) -> None:
     from myelectricaldatapy.analytics import EnedisAnalytics
 
     with patch(
-        "myelectricaldatapy.analytics.EnedisAnalytics", wraps=EnedisAnalytics
+        "myelectricaldatapy.mypdl.EnedisAnalytics", wraps=EnedisAnalytics
     ) as analytics:
         api = EnedisByPDL(PDL, CLIENT_ID, CLIENT_SECRET, session=session)
         api.set_data_fetch(DAILY_CONSUM)

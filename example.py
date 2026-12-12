@@ -44,8 +44,7 @@ async def async_main() -> None:
         except EnedisException as error:
             logger.error(error)
 
-    # High-level helper for one delivery point (statistics need pandas:
-    # pip install "myelectricaldatapy[analytics]").
+    # High-level helper for one delivery point.
     async with EnedisByPDL(PDL, CLIENT_ID, CLIENT_SECRET) as my_pdl:
         try:
             await my_pdl.async_update()

@@ -33,11 +33,7 @@ dependencies    = [
 myelectricaldatapy = "myelectricaldatapy.cli:main"
 
 [project.optional-dependencies]
-analytics = [
-    "pandas>=2.0.2",
-]
 dev = [
-    "pandas>=2.0.2",
     "prek",
     "ruff",
     "yamllint",
@@ -47,7 +43,6 @@ dev = [
     "typing_extensions",
     "freezegun",
     "mypy",
-    "pandas-stubs",
 ]
 
 [project.urls]

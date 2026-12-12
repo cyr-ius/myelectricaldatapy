@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime as dt
-import subprocess
-import sys
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
@@ -603,20 +601,6 @@ DATA = {
 }
 
 
-def test_data_collect_to_dataframe() -> None:
-    import pandas as pd
-
-    frame = DataCollect.model_validate(DATA).to_dataframe()
-    assert list(frame.index) == [pd.Timestamp("2026-12-10"), pd.Timestamp("2026-12-11")]
-    assert frame.index.name == "date"
-    assert frame["value"].tolist() == [1200, 1500]
-    assert pd.api.types.is_numeric_dtype(frame["value"])
-
-    empty = DataCollect.model_validate({"meter_reading": {}}).to_dataframe()
-    assert empty.empty
-    assert list(empty.columns) == ["value"]
-
-
 def test_data_collect_to_csv(tmp_path) -> None:
     data = DataCollect.model_validate(DATA)
     text = data.to_csv()
@@ -624,25 +608,3 @@ def test_data_collect_to_csv(tmp_path) -> None:
     path = tmp_path / "data.csv"
     assert data.to_csv(path) is None
     assert path.read_text() == text
-
-
-def test_to_dataframe_without_pandas(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "pandas", None)
-    with pytest.raises(ImportError, match=r"myelectricaldatapy\[analytics\]"):
-        DataCollect.model_validate(DATA).to_dataframe()
-
-
-def test_import_does_not_load_pandas() -> None:
-    """pandas is optional: importing the package and Enedis must not load it."""
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys, myelectricaldatapy;"
-                "from myelectricaldatapy import Enedis, EnedisByPDL;"
-                "assert 'pandas' not in sys.modules"
-            ),
-        ],
-        check=True,
-    )

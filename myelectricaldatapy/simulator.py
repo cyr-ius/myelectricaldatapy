@@ -1,4 +1,4 @@
-"""Offer comparison and self-consumption simulation (pure Python, no pandas).
+"""Offer comparison and self-consumption simulation.
 
 Conventions
 -----------
