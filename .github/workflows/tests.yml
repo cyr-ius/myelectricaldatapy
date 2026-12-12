@@ -12,3 +12,23 @@ permissions:
 jobs:
   tests:
     uses: cyr-ius/.github/.github/workflows/py-tests.yml@v1
+
+  import-without-pandas:
+    name: Import without optional dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # setuptools-scm needs the tags
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the package without extras
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install .
+      - name: Check pandas is not installed and the package imports
+        run: |
+          ! /tmp/venv/bin/python -c "import pandas"
+          /tmp/venv/bin/python -c "from myelectricaldatapy import Enedis"
+          /tmp/venv/bin/python -m myelectricaldatapy --help

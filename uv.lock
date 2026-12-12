@@ -3,10 +3,10 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version < '3.14' and sys_platform == 'emscripten'",
@@ -703,14 +703,17 @@ name = "myelectricaldatapy"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
-    { name = "pandas" },
     { name = "pydantic" },
 ]
 
 [package.optional-dependencies]
+analytics = [
+    { name = "pandas" },
+]
 dev = [
     { name = "freezegun" },
     { name = "mypy" },
+    { name = "pandas" },
     { name = "pandas-stubs" },
     { name = "prek" },
     { name = "pytest" },
@@ -726,7 +729,8 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.8.1" },
     { name = "freezegun", marker = "extra == 'dev'" },
     { name = "mypy", marker = "extra == 'dev'" },
-    { name = "pandas", specifier = ">=2.0.2" },
+    { name = "pandas", marker = "extra == 'analytics'", specifier = ">=2.0.2" },
+    { name = "pandas", marker = "extra == 'dev'", specifier = ">=2.0.2" },
     { name = "pandas-stubs", marker = "extra == 'dev'" },
     { name = "prek", marker = "extra == 'dev'" },
     { name = "pydantic", specifier = ">=2.5" },
@@ -737,7 +741,7 @@ requires-dist = [
     { name = "typing-extensions", marker = "extra == 'dev'" },
     { name = "yamllint", marker = "extra == 'dev'" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["analytics", "dev"]
 
 [[package]]
 name = "mypy"

@@ -26,12 +26,18 @@ classifiers = [
 requires-python = ">=3.12"
 dependencies    = [
     "aiohttp>=3.8.1",
-    "pandas>=2.0.2",
     "pydantic>=2.5",
 ]
 
+[project.scripts]
+myelectricaldatapy = "myelectricaldatapy.cli:main"
+
 [project.optional-dependencies]
+analytics = [
+    "pandas>=2.0.2",
+]
 dev = [
+    "pandas>=2.0.2",
     "prek",
     "ruff",
     "yamllint",

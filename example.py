@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Example code."""
+"""Example code.
+
+For quick queries without writing code, see the command line interface:
+``MED_CLIENT_ID=... MED_CLIENT_SECRET=... python -m myelectricaldatapy --help``.
+"""
 
 import asyncio
 from datetime import timedelta
@@ -10,16 +14,13 @@ import yaml
 from myelectricaldatapy import Enedis, EnedisByPDL, EnedisException
 from myelectricaldatapy.tz import local_now
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
-# create console handler and set level to debug
-ch = logging.StreamHandler()
-formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-ch.setFormatter(formatter)
-logger.addHandler(ch)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
 
-# Fill out the secrets in secrets.yaml, you can find an example
-# _secrets.yaml file, which has to be renamed after filling out the secrets.
+# Fill out the secrets in secrets.yaml (see _secrets.yaml for an example).
 with open("./secrets.yaml", encoding="UTF-8") as file:
     secrets = yaml.safe_load(file)
 
@@ -30,35 +31,28 @@ PDL = secrets["PDL"]
 
 async def async_main() -> None:
     """Main function."""
+    end = local_now()
+    start = end - timedelta(days=7)
 
-    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+    # Low-level client: one method per API endpoint, pydantic models returned.
+    async with Enedis(CLIENT_ID, CLIENT_SECRET) as api:
+        try:
+            logger.info(await api.async_get_pdls())
+            logger.info(await api.async_get_contract(PDL))
+            logger.info(await api.async_get_address(PDL))
+            logger.info(await api.async_get_daily_consumption(PDL, start, end))
+        except EnedisException as error:
+            logger.error(error)
 
-    try:
-        logger.info(await api.async_get_pdls())
-        start = local_now() - timedelta(days=7)
-        end = local_now()
-        data = await api.async_fetch_datas("consumption_load_curve", PDL, start, end)
-        logger.info(data)
-        data = await api.async_get_contract(PDL)
-        logger.info(data)
-        data = await api.async_get_addresses(PDL)
-        logger.info(data)
-    except EnedisException as error:
-        logger.error(error)
-
-    await api.async_close()
-
-    myPdl = EnedisByPDL(PDL, CLIENT_ID, CLIENT_SECRET)
-    try:
-        await myPdl.async_update()
-        logger.info(myPdl.stats)
-    except EnedisException as error:
-        logger.error(error)
-
-    await myPdl.async_close()
+    # High-level helper for one delivery point (statistics need pandas:
+    # pip install "myelectricaldatapy[analytics]").
+    async with EnedisByPDL(PDL, CLIENT_ID, CLIENT_SECRET) as my_pdl:
+        try:
+            await my_pdl.async_update()
+            logger.info(my_pdl.stats)
+        except EnedisException as error:
+            logger.error(error)
 
 
 if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     asyncio.run(async_main())

@@ -64,7 +64,7 @@ async def test_standard_daily_consumption_with_prices(
         pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
     )
     api.set_data_fetch(DAILY_CONSUM, prices=STANDARD_PRICE)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["notes"] == "standard"
@@ -78,7 +78,7 @@ async def test_daily_consumption_with_subscription(mock_enedis: Mock, session) -
         pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
     )
     api.set_data_fetch(DAILY_CONSUM, prices={**STANDARD_PRICE, "subscription": 31.0})
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     days = resultat[0]["date"].days_in_month
@@ -105,7 +105,7 @@ async def test_hphc_detail_consumption_with_subscription(
         prices={**HPHC_PRICE, "subscription": 24.0},
         intervals=OFFPEAK_INTERVALS,
     )
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     for row in resultat:
@@ -176,7 +176,7 @@ async def test_standard_detail_consumption(mock_enedis: Mock, session) -> None:
         pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
     )
     api.set_data_fetch(DETAIL_CONSUM)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["notes"] == "standard"
@@ -192,7 +192,7 @@ async def test_standard_detail_consumption_with_prices(
         pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
     )
     api.set_data_fetch(DETAIL_CONSUM, prices=STANDARD_PRICE)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["notes"] == "standard"
@@ -210,7 +210,7 @@ async def test_hphc_detail_consumption(mock_enedis: Mock, session) -> None:
         subscription="hphc",
     )
     api.set_data_fetch(DETAIL_CONSUM, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
     assert resultat[27]["value"] == 1.296
     assert resultat[28]["value"] == 0.618
@@ -227,7 +227,7 @@ async def test_hphc_detail_consumption_with_prices(mock_enedis: Mock, session) -
         subscription="hphc",
     )
     api.set_data_fetch(DETAIL_CONSUM, prices=HPHC_PRICE, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["notes"] == "offpeak"
@@ -246,7 +246,7 @@ async def test_hphc_daily_consumption(mock_enedis: Mock, session) -> None:
         subscription="hphc",
     )
     api.set_data_fetch(DAILY_CONSUM, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["value"] == 42.045
@@ -263,7 +263,7 @@ async def test_hphc_daily_consumption_with_prices(mock_enedis: Mock, session) ->
         subscription="hphc",
     )
     api.set_data_fetch(DAILY_CONSUM, prices=HPHC_PRICE, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
     assert resultat[0]["value"] == 42.045
@@ -336,7 +336,7 @@ async def test_hphc_cumsums(mock_enedis: Mock, session) -> None:
         cum_value=CUMSUM_VALUE,
         cum_price=CUMSUM_PRICE,
     )
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
     # offpeak
     assert resultat[0]["sum_value"] == resultat[0]["value"] + 1000
@@ -363,7 +363,7 @@ async def test_hphc_cumsum_range(mock_enedis: Mock, session) -> None:  # pylint:
         prices=HPHC_PRICE,
         intervals=OFFPEAK_INTERVALS,
     )
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
     # offpeak
     assert resultat[0]["sum_value"] is not None
@@ -381,7 +381,7 @@ async def test_hphc_cumsum_range(mock_enedis: Mock, session) -> None:  # pylint:
         "myelectricaldatapy.Enedis.async_fetch_datas",
         side_effect=[mock_enedis, LimitReached(500, {"detail": "Limit reached"})],
     ):
-        await api._async_fetch_data()
+        await api.async_refresh_collects()
         resultat = api.stats["consumption"]
         assert resultat[0]["sum_value"] is not None
 
@@ -449,7 +449,7 @@ async def test_production(mock_enedis: Mock, session) -> None:
         subscription="tempo",
     )
     api.set_data_fetch(DAILY_PROD, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats.get("production")
     assert resultat[0].get("tempo") is None
     assert resultat[0].get("price") is None
@@ -467,7 +467,7 @@ async def test_production_with_price(mock_enedis: Mock, session) -> None:
         subscription="tempo",
     )
     api.set_data_fetch(DAILY_PROD, prices=STANDARD_PRICE, intervals=OFFPEAK_INTERVALS)
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats.get("production")
     assert round(resultat[1].get("price", 0), 3) == 5.519
     assert resultat[1].get("value") == 32.464
@@ -485,7 +485,7 @@ async def test_start_date(mock_enedis: Mock, session) -> None:
         DETAIL_CONSUM,
         start=dt.strptime("2023-3-7", "%Y-%m-%d").replace(tzinfo=LOCAL_TIMEZONE),
     )
-    await api._async_fetch_data()
+    await api.async_refresh_collects()
     resultat = api.stats["consumption"]
     assert len(resultat) == 0
 

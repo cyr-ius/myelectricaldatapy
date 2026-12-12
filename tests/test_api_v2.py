@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime as dt
+import subprocess
+import sys
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
@@ -10,7 +12,19 @@ from zoneinfo import ZoneInfo
 from freezegun import freeze_time
 import pytest
 
-from myelectricaldatapy import Enedis, EnedisException, EnergyOffer, tz
+from myelectricaldatapy import (
+    DAILY_CONSUM,
+    Contract,
+    DataCollect,
+    Enedis,
+    EnedisException,
+    EnergyOffer,
+    PayloadError,
+    Pdl,
+    ServiceName,
+    tz,
+)
+from myelectricaldatapy.api import SERVICE_PATHS
 from myelectricaldatapy.auth import EnedisAuth
 
 from .consts import CLIENT_ID, CLIENT_SECRET, PDL
@@ -437,3 +451,198 @@ async def test_measure_2026_power(api: Enedis) -> None:
 
     assert power.meter_reading.reading_type.unit == "VA"
     assert power.meter_reading.interval_reading[0].value == "10250"
+
+
+async def test_context_manager_closes_owned_session() -> None:
+    """A session created by the library is closed on exit."""
+    async with Enedis(CLIENT_ID, CLIENT_SECRET) as api:
+        session = api.auth.session
+        assert not session.closed
+    assert session.closed
+
+
+async def test_context_manager_keeps_given_session(session) -> None:
+    """A session given by the caller is left open."""
+    async with Enedis(CLIENT_ID, CLIENT_SECRET, session=session) as api:
+        assert api.auth.session is session
+    assert not session.closed
+    # async_close still closes it explicitly.
+    await api.async_close()
+    assert session.closed
+
+
+async def test_pdls_are_typed(api: Enedis) -> None:
+    api.async_request = _routes(
+        **{
+            "/pdl": [
+                {
+                    "usage_point_id": PDL,
+                    "name": "Maison",
+                    "offpeak_hours": ["22:00-06:00"],
+                    "selected_offer_id": "o1",
+                    "has_production": False,
+                },
+                {"name": "no id: skipped"},
+                "not a dict",
+            ]
+        }
+    )
+    pdls = await api.async_get_pdls()
+    assert pdls == [
+        Pdl(
+            usage_point_id=PDL,
+            name="Maison",
+            offpeak_hours=["22:00-06:00"],
+            selected_offer_id="o1",
+            has_production=False,
+        )
+    ]
+    assert pdls[0].is_active is True
+    assert pdls[0].model_extra == {"has_production": False}
+
+
+async def test_pdls_unexpected_payload(api: Enedis) -> None:
+    api.async_request = _routes(**{"/pdl": {"detail": "nope"}})
+    with pytest.raises(PayloadError):
+        await api.async_get_pdls()
+
+
+async def test_contact(api: Enedis) -> None:
+    contact = {"customer_id": "1", "contact_data": {"email": "jean@example.org"}}
+    mock = _routes(**{f"/enedis/contact/{PDL}": contact})
+    api.async_request = mock
+    assert await api.async_get_contact(PDL) == contact
+    assert mock.await_args.kwargs["params"] == {"use_cache": "true"}
+
+
+async def test_contact_2026_situations(api: Enedis) -> None:
+    """A list of contract situations gives the consumption one."""
+    situations = [
+        {"contract_type": "Contrat GRD-A", "contact_data": {"phone": "1"}},
+        {"contract_type": "Contrat GRD-F", "contact_data": {"phone": "2"}},
+    ]
+    api.async_request = _routes(**{f"/enedis/contact/{PDL}": situations})
+    assert (await api.async_get_contact(PDL))["contact_data"] == {"phone": "2"}
+
+
+async def test_contact_unexpected_payload(api: Enedis) -> None:
+    api.async_request = _routes(**{f"/enedis/contact/{PDL}": "oops"})
+    with pytest.raises(PayloadError):
+        await api.async_get_contact(PDL)
+
+
+@pytest.mark.parametrize(
+    "service", [ServiceName.DAILY_CONSUMPTION, "daily_consumption", DAILY_CONSUM]
+)
+async def test_fetch_datas_accepts_service_name(api: Enedis, service) -> None:
+    mock = _routes(**{f"/enedis/consumption/daily/{PDL}": {"meter_reading": {}}})
+    api.async_request = mock
+    await api.async_fetch_datas(service, PDL)
+    assert mock.await_args.kwargs["path"] == f"/enedis/consumption/daily/{PDL}"
+
+
+async def test_fetch_datas_valid_access_service_name(api: Enedis) -> None:
+    api.async_request = _routes(**{"/pdl": [{"usage_point_id": PDL}]})
+    assert (await api.async_fetch_datas(ServiceName.VALID_ACCESS, PDL))["valid"]
+
+
+def test_service_name_covers_service_paths() -> None:
+    assert {*SERVICE_PATHS, "valid_access"} == {member.value for member in ServiceName}
+
+
+def test_contract_offpeak_intervals() -> None:
+    contract = Contract(offpeak_hours="HC (01H30-08H00;12H30-14H00)")
+    assert contract.offpeak_intervals == [("01H30", "08H00"), ("12H30", "14H00")]
+    assert Contract().offpeak_intervals == []
+
+
+async def test_offpeaks_per_pdl(api: Enedis, monkeypatch) -> None:
+    """Each PDL is checked against the off-peak hours of its own contract."""
+    monkeypatch.setattr(tz, "_override_timezone", ZoneInfo("Europe/Paris"))
+    other = "99999999999999"
+    mock = _routes(
+        **{
+            f"/enedis/contract/{PDL}": CONTRACT_2026,
+            f"/enedis/contract/{other}": {**CONTRACT_2026, "comptage": None},
+            "/pdl": [
+                {"usage_point_id": PDL},
+                {"usage_point_id": other, "offpeak_hours": ["12:30-14:00"]},
+            ],
+        }
+    )
+    api.async_request = mock
+    paris = ZoneInfo("Europe/Paris")
+    night = dt(2026, 12, 12, 23, 0, tzinfo=paris)
+    noon = dt(2026, 12, 12, 13, 0, tzinfo=paris)
+
+    assert await api.async_check_offpeak(PDL, night) is True
+    assert await api.async_check_offpeak(other, night) is False
+    assert await api.async_check_offpeak(other, noon) is True
+    assert await api.async_check_offpeak(PDL, noon) is False
+    assert await api.async_get_offpeaks(PDL) == [("22H00", "06H00")]
+    assert await api.async_get_offpeaks(other) == [("12H30", "14H00")]
+    # One contract call per PDL, then served from memory.
+    contract_calls = [
+        call
+        for call in mock.await_args_list
+        if call.kwargs["path"].startswith("/enedis/contract/")
+    ]
+    assert len(contract_calls) == 2
+    # Backward compatible attribute: the last contract read.
+    assert api.offpeaks == [("12H30", "14H00")]
+
+
+DATA = {
+    "meter_reading": {
+        "usage_point_id": PDL,
+        "interval_reading": [
+            {"value": "1200", "date": "2026-12-10"},
+            {"value": "1500", "date": "2026-12-11"},
+        ],
+    }
+}
+
+
+def test_data_collect_to_dataframe() -> None:
+    import pandas as pd
+
+    frame = DataCollect.model_validate(DATA).to_dataframe()
+    assert list(frame.index) == [pd.Timestamp("2026-12-10"), pd.Timestamp("2026-12-11")]
+    assert frame.index.name == "date"
+    assert frame["value"].tolist() == [1200, 1500]
+    assert pd.api.types.is_numeric_dtype(frame["value"])
+
+    empty = DataCollect.model_validate({"meter_reading": {}}).to_dataframe()
+    assert empty.empty
+    assert list(empty.columns) == ["value"]
+
+
+def test_data_collect_to_csv(tmp_path) -> None:
+    data = DataCollect.model_validate(DATA)
+    text = data.to_csv()
+    assert text.splitlines() == ["date,value", "2026-12-10,1200", "2026-12-11,1500"]
+    path = tmp_path / "data.csv"
+    assert data.to_csv(path) is None
+    assert path.read_text() == text
+
+
+def test_to_dataframe_without_pandas(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    with pytest.raises(ImportError, match=r"myelectricaldatapy\[analytics\]"):
+        DataCollect.model_validate(DATA).to_dataframe()
+
+
+def test_import_does_not_load_pandas() -> None:
+    """pandas is optional: importing the package and Enedis must not load it."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, myelectricaldatapy;"
+                "from myelectricaldatapy import Enedis, EnedisByPDL;"
+                "assert 'pandas' not in sys.modules"
+            ),
+        ],
+        check=True,
+    )
