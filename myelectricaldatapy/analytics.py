@@ -18,14 +18,24 @@ logger = logging.getLogger(__name__)
 class EnedisAnalytics:
     """Data analytics."""
 
-    def __init__(self, data: Any, timezone: _tzinfo | None = None) -> None:
-        """Initialize Dataframe."""
+    def __init__(
+        self,
+        data: Any,
+        timezone: _tzinfo | None = None,
+        shift_to_interval_start: bool = True,
+    ) -> None:
+        """Initialize Dataframe.
+
+        shift_to_interval_start: move load curve timestamps from the END of
+            their interval (raw Enedis) to its START. Pass False for data from
+            the MyElectricalData v2 gateway, which already stamps the start.
+        """
         # Resolved per instance (not at import/class-definition time) so a
         # timezone set later via tz.set_local_timezone(), or passed here
         # explicitly, is honored.
         self.local_timezone = timezone or get_local_timezone()
         try:
-            if isinstance(data, list):
+            if isinstance(data, list) and shift_to_interval_start:
                 data = self._shift_timestamps_to_interval_start(data)
             self.df = pd.DataFrame(data)
         except Exception as error:  # normalized below

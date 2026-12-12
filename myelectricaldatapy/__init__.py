@@ -4,6 +4,7 @@ from .api import Enedis
 from .const import *
 from .exceptions import (
     AnalyticsError,
+    AuthenticationError,
     EnedisException,
     HttpRequestError,
     LimitReached,
@@ -43,6 +44,7 @@ from .tz import get_local_timezone, set_local_timezone
 __all__ = [
     "AccessResponse",
     "AnalyticsError",
+    "AuthenticationError",
     "ConsumptionCollect",
     "Contract",
     "Cum",

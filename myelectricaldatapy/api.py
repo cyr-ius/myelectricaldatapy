@@ -1,7 +1,7 @@
-"""Class for Enedis Gateway (http://www.myelectricaldata.fr)."""
+"""Class for the MyElectricalData v2 API (https://www.v2.myelectricaldata.fr)."""
 
 from collections.abc import Generator
-from datetime import date, datetime as dt, timedelta
+from datetime import UTC, date, datetime as dt, timedelta
 import logging
 import re
 from typing import Any
@@ -9,14 +9,21 @@ from typing import Any
 from aiohttp import ClientSession
 from pydantic import BaseModel, ValidationError
 
-from .auth import EnedisAuth
+from .auth import URL, EnedisAuth
 from .const import DAILY_CONSUM, DAILY_PROD, DETAIL_CONSUM, DETAIL_PROD
 from .exceptions import EnedisException, LimitReached, PayloadError
+from .formats import (
+    address_from_2026,
+    contract_from_2026,
+    identity_from_2026,
+    offpeak_hours_text,
+)
 from .types import (
     AccessResponse,
     Contract,
     CustomerResponse,
     DataCollect,
+    EcowattDay,
     EcowattMapping,
     EcowattResponse,
     IdentityResponse,
@@ -31,6 +38,33 @@ from .types import (
 from .tz import as_local, get_local_timezone, local_now
 
 logger = logging.getLogger(__name__)
+
+# Old gateway service names -> v2 paths (``{pdl}`` is the usage point id).
+SERVICE_PATHS: dict[str, str] = {
+    "addresses": "/enedis/address/{pdl}",
+    "contact": "/enedis/contact/{pdl}",
+    "contracts": "/enedis/contract/{pdl}",
+    "identity": "/enedis/customer/{pdl}",
+    "daily_consumption": "/enedis/consumption/daily/{pdl}",
+    "consumption_load_curve": "/enedis/consumption/detail/{pdl}",
+    "daily_production": "/enedis/production/daily/{pdl}",
+    "production_load_curve": "/enedis/production/detail/{pdl}",
+    "daily_consumption_max_power": "/enedis/power/{pdl}",
+}
+
+# Load curves over any range (max 2 years): the gateway splits them into the
+# 7-day chunks Enedis accepts and caches every day.
+DETAIL_BATCH_PATHS: dict[str, str] = {
+    "consumption_load_curve": "/enedis/consumption/detail/batch/{pdl}",
+    "production_load_curve": "/enedis/production/detail/batch/{pdl}",
+}
+
+# Longest range accepted by /ecowatt/history.
+ECOWATT_MAX_DAYS = 365
+
+# Tempo days granted per season (1 September -> 31 August); blue gets the rest.
+TEMPO_WHITE_DAYS = 43
+TEMPO_RED_DAYS = 22
 
 
 def _validate[ModelT: BaseModel](model: type[ModelT], raw: Any) -> ModelT:
@@ -51,34 +85,80 @@ class Enedis:
     """Enedis API."""
 
     def __init__(
-        self, token: str, session: ClientSession | None = None, timeout: int = 30
+        self,
+        client_id: str,
+        client_secret: str,
+        session: ClientSession | None = None,
+        timeout: int = 30,
+        base_url: str = URL,
     ) -> None:
-        """Initialize."""
+        """Initialize.
+
+        client_id / client_secret: the OAuth 2.0 credentials shown in the
+            "Mon compte" page of MyElectricalData.
+        """
 
         session = session or ClientSession()
-        self.auth = EnedisAuth(session, token, timeout)
+        self.auth = EnedisAuth(session, client_id, client_secret, timeout, base_url)
         self.async_request = self.auth.async_request
         self.offpeaks: list[tuple[str, str]] = []
+        self._pdls: list[dict[str, Any]] | None = None
         self.last_access: date | None = None
 
     async def async_fetch_datas(
-        self, service: Service, pdl: str, start: dt | None = None, end: dt | None = None
+        self,
+        service: Service,
+        pdl: str,
+        start: dt | None = None,
+        end: dt | None = None,
+        use_cache: bool = True,
     ) -> Any:
-        """Retrieve date from service."""
+        """Retrieve data from service.
+
+        ``end`` is excluded, like Enedis: end=today returns data up to yesterday.
+        ``use_cache=False`` bypasses the gateway cache and counts against the
+        daily no-cache quota.
+        """
+
+        if service == "valid_access":
+            return (await self.async_valid_access(pdl)).model_dump()
+        if (template := SERVICE_PATHS.get(service)) is None:
+            raise EnedisException(f"Unknown service: {service}")
 
         self.last_access = local_now()
-        path_range = ""
+        params: dict[str, str] = {"use_cache": "true" if use_cache else "false"}
         if start and end:
-            start_date = start.strftime("%Y-%m-%d")
-            end_date = end.strftime("%Y-%m-%d")
-            path_range = f"/start/{start_date}/end/{end_date}"
-        path = f"/{service}/{pdl}{path_range}"
-        return await self.async_request(path=path)
+            params["start"] = start.strftime("%Y-%m-%d")
+            params["end"] = end.strftime("%Y-%m-%d")
+        return await self.async_request(path=template.format(pdl=pdl), params=params)
+
+    async def async_get_pdls(self) -> list[dict[str, Any]]:
+        """Return the delivery points (PDL) registered on the account."""
+        data = await self.async_request(path="/pdl")
+        if not isinstance(data, list):
+            raise PayloadError(f"Unexpected PDL list from MyElectricalData: {data}")
+        self._pdls = [pdl for pdl in data if isinstance(pdl, dict)]
+        return self._pdls
 
     async def async_valid_access(self, pdl: str) -> AccessResponse:
-        """Return valid access."""
-        return _validate(
-            AccessResponse, await self.async_fetch_datas("valid_access", pdl)
+        """Return valid access.
+
+        The v2 API has no ``valid_access`` endpoint: access is valid when the
+        PDL is registered and active on the account. Quota refusals are raised
+        as :class:`ThrottlingError` by the data calls themselves.
+        """
+        self.last_access = local_now()
+        for item in await self.async_get_pdls():
+            if item.get("usage_point_id") == pdl:
+                active = item.get("is_active", True) is True
+                return AccessResponse(
+                    valid=active,
+                    information=item.get("name")
+                    if active
+                    else "PDL is disabled on MyElectricalData",
+                )
+        return AccessResponse(
+            valid=False, information="PDL not registered on MyElectricalData"
         )
 
     async def async_has_access(self, pdl: str) -> bool:
@@ -87,22 +167,39 @@ class Enedis:
         return access.valid is True
 
     async def async_get_contract(self, pdl: str) -> Contract | None:
-        """Return contract information."""
+        """Return contract information.
+
+        When Enedis gives no off-peak hours (``comptage`` unavailable), they
+        are taken from the PDL settings of the MyElectricalData account.
+        """
         contract: Contract | None = None
         contracts = await self.async_get_contracts(pdl)
         for usage_point in contracts.customer.usage_points:
             if usage_point.usage_point.usage_point_id == pdl:
                 contract = usage_point.contracts
-                if contract and contract.offpeak_hours:
-                    self.offpeaks = re.findall(
-                        "(?:(\\w+)-(\\w+))+", contract.offpeak_hours
-                    )
+        if contract is not None and not contract.offpeak_hours:
+            contract.offpeak_hours = await self._async_pdl_offpeak_hours(pdl)
+        if contract and contract.offpeak_hours:
+            self.offpeaks = re.findall("(?:(\\w+)-(\\w+))+", contract.offpeak_hours)
         return contract
+
+    async def _async_pdl_offpeak_hours(self, pdl: str) -> str | None:
+        """Off-peak hours set on the PDL of the MyElectricalData account."""
+        try:
+            pdls = self._pdls if self._pdls is not None else await self.async_get_pdls()
+        except EnedisException as error:
+            logger.debug("Could not read the PDL settings: %s", error)
+            return None
+        for item in pdls:
+            if item.get("usage_point_id") == pdl:
+                return offpeak_hours_text(item.get("offpeak_hours"))
+        return None
 
     async def async_get_contracts(self, pdl: str) -> CustomerResponse:
         """Return all contracts information."""
         return _validate(
-            CustomerResponse, await self.async_fetch_datas("contracts", pdl)
+            CustomerResponse,
+            contract_from_2026(await self.async_fetch_datas("contracts", pdl), pdl),
         )
 
     async def async_get_address(self, pdl: str) -> UsagePoint | None:
@@ -117,73 +214,163 @@ class Enedis:
     async def async_get_addresses(self, pdl: str) -> CustomerResponse:
         """Return all addresses information."""
         return _validate(
-            CustomerResponse, await self.async_fetch_datas("addresses", pdl)
+            CustomerResponse,
+            address_from_2026(await self.async_fetch_datas("addresses", pdl), pdl),
         )
 
     async def async_get_tempo(
         self, start: dt | None = None, end: dt | None = None
     ) -> TempoMapping:
-        """Return Tempo Day."""
-        str_start = (
-            start.strftime("%Y-%m-%d") if start else local_now().strftime("%Y-%m-%d")
+        """Return the Tempo colour per day (defaults to today and tomorrow)."""
+        today = local_now().date()
+        first = start.date() if start else today
+        last = end.date() if end else today + timedelta(days=1)
+        return await self._async_tempo_calendar(first, last)
+
+    async def _async_tempo_calendar(self, first: date, last: date) -> TempoMapping:
+        """Tempo colours from ``first`` to ``last`` included.
+
+        The gateway filters on the day stored as a UTC timestamp (the 12th is
+        2026-12-11T23:00Z), which drops the first requested day: widen the
+        query by one day on each side and filter on the returned date.
+        """
+        raw = await self.async_request(
+            path="/tempo/days",
+            params={
+                "start_date": (first - timedelta(days=1)).isoformat(),
+                "end_date": (last + timedelta(days=1)).isoformat(),
+            },
         )
-        str_end = (
-            end.strftime("%Y-%m-%d")
-            if end
-            else (local_now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        )
-        raw = await self.auth.async_request(path=f"/rte/tempo/{str_start}/{str_end}")
         try:
-            return TempoResponse.validate_python(raw)
-        except ValidationError as error:
+            return TempoResponse.validate_python(
+                {
+                    day["date"]: day["color"]
+                    for day in raw
+                    if first.isoformat() <= str(day["date"]) <= last.isoformat()
+                }
+            )
+        except (KeyError, TypeError, ValidationError) as error:
             logger.debug("Unexpected tempo payload: %s (%s)", raw, error)
             return {}
 
     async def async_get_tempo_days(self) -> TempoDays | None:
-        """Summary Tempo days before the end of year."""
-        raw = await self.auth.async_request(path="/edf/tempo/days")
-        try:
-            return TempoDays.model_validate(raw)
-        except ValidationError as error:
-            logger.debug("Unexpected tempo days payload: %s (%s)", raw, error)
-            return None
+        """Tempo days remaining per colour in the current season.
 
-    async def async_get_tempo_prices(self) -> Prices | None:
-        """Return Tempo prices as a :class:`Prices` model, one value per colour."""
-        raw = await self.auth.async_request(path="/edf/tempo/price")
+        Computed from the season calendar (1 September -> 31 August): 22 red,
+        43 white and every other day blue.
+        """
+        today = local_now().date()
+        year = today.year if today.month >= 9 else today.year - 1
+        season_start, season_end = date(year, 9, 1), date(year + 1, 8, 31)
+        try:
+            used = await self._async_tempo_calendar(season_start, season_end)
+        except EnedisException as error:
+            logger.debug("Could not read the tempo calendar: %s", error)
+            return None
+        if not used:
+            return None
+        colors = list(used.values())
+        blue_days = (season_end - season_start).days + 1 - TEMPO_WHITE_DAYS
+        blue_days -= TEMPO_RED_DAYS
+        return TempoDays(
+            blue=max(blue_days - colors.count("blue"), 0),
+            white=max(TEMPO_WHITE_DAYS - colors.count("white"), 0),
+            red=max(TEMPO_RED_DAYS - colors.count("red"), 0),
+        )
+
+    async def async_get_tempo_prices(self, provider: str = "EDF") -> Prices | None:
+        """Return Tempo prices as a :class:`Prices` model, one value per colour.
+
+        Taken from the current Tempo offer of ``provider`` in the
+        MyElectricalData offers catalogue (kWh prices do not depend on the
+        subscribed power).
+        """
+        providers = await self.async_request(path="/energy/providers")
+        provider_id = next(
+            (
+                item.get("id")
+                for item in providers or []
+                if isinstance(item, dict)
+                and str(item.get("name", "")).lower() == provider.lower()
+            ),
+            None,
+        )
+        if provider_id is None:
+            logger.debug("Energy provider %s not found", provider)
+            return None
+        offers = await self.async_request(
+            path="/energy/offers", params={"provider_id": provider_id}
+        )
+        offer = next(
+            (
+                item
+                for item in offers or []
+                if isinstance(item, dict)
+                and item.get("offer_type") == "TEMPO"
+                and item.get("is_active", True)
+            ),
+            None,
+        )
+        if offer is None:
+            logger.debug("No Tempo offer found for %s", provider)
+            return None
         try:
             return Prices(
                 standard=TempoPrice(
-                    blue=raw.get("blue_hp", 0),
-                    white=raw.get("white_hp", 0),
-                    red=raw.get("red_hp", 0),
+                    blue=float(offer["tempo_blue_hp"]),
+                    white=float(offer["tempo_white_hp"]),
+                    red=float(offer["tempo_red_hp"]),
                 ),
                 offpeak=TempoPrice(
-                    blue=raw.get("blue_hc", 0),
-                    white=raw.get("white_hc", 0),
-                    red=raw.get("red_hc", 0),
+                    blue=float(offer["tempo_blue_hc"]),
+                    white=float(offer["tempo_white_hc"]),
+                    red=float(offer["tempo_red_hc"]),
                 ),
             )
-        except (AttributeError, ValidationError) as error:
-            logger.debug("Unexpected tempo prices payload: %s (%s)", raw, error)
+        except (KeyError, TypeError, ValueError, ValidationError) as error:
+            logger.debug("Unexpected tempo offer payload: %s (%s)", offer, error)
             return None
 
     async def async_get_ecowatt(
         self, start: dt | None = None, end: dt | None = None
     ) -> EcowattMapping:
-        """Return Ecowatt information."""
-        str_start = (
-            start.strftime("%Y-%m-%d") if start else local_now().strftime("%Y-%m-%d")
+        """Return Ecowatt information, one entry per local day.
+
+        Defaults to today and tomorrow. RTE publishes up to 4 days ahead.
+        """
+        local_timezone = get_local_timezone()
+        today = local_now().date()
+        first = start.date() if start else today
+        last = end.date() if end else today + timedelta(days=1)
+        first = max(first, last - timedelta(days=ECOWATT_MAX_DAYS - 2))
+        # ``periode`` is the local midnight stored in UTC (2026-12-12T23:00:00
+        # for the 13th): widen the query by one day on each side.
+        raw = await self.async_request(
+            path="/ecowatt/history",
+            params={
+                "start_date": (first - timedelta(days=1)).isoformat(),
+                "end_date": (last + timedelta(days=1)).isoformat(),
+            },
         )
-        str_end = (
-            end.strftime("%Y-%m-%d")
-            if end
-            else (local_now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        )
-        raw = await self.async_request(path=f"/rte/ecowatt/{str_start}/{str_end}")
         try:
-            return EcowattResponse.validate_python(raw)
-        except ValidationError as error:
+            mapping: dict[str, EcowattDay] = {}
+            for signal in raw:
+                periode = dt.fromisoformat(str(signal["periode"]))
+                if periode.tzinfo is None:
+                    periode = periode.replace(tzinfo=UTC)
+                day = periode.astimezone(local_timezone).date()
+                if not first <= day <= last:
+                    continue
+                mapping[day.isoformat()] = EcowattDay(
+                    value=signal["dvalue"],
+                    message=signal.get("message") or "",
+                    detail={
+                        f"{day.isoformat()} {hour:02d}:00:00": value
+                        for hour, value in enumerate(signal.get("values") or [])
+                    },
+                )
+            return EcowattResponse.validate_python(mapping)
+        except (KeyError, TypeError, ValueError, ValidationError) as error:
             logger.debug("Unexpected ecowatt payload: %s (%s)", raw, error)
             return {}
 
@@ -218,7 +405,8 @@ class Enedis:
     async def async_get_identity(self, pdl: str) -> IdentityResponse:
         """Get identity."""
         return _validate(
-            IdentityResponse, await self.async_fetch_datas("identity", pdl)
+            IdentityResponse,
+            identity_from_2026(await self.async_fetch_datas("identity", pdl)),
         )
 
     async def async_get_daily_consumption(
@@ -240,13 +428,13 @@ class Enedis:
     async def async_get_details_consumption(
         self, pdl: str, start: dt, end: dt
     ) -> DataCollect | None:
-        """Get consumption details. (max: 7 days)."""
+        """Get consumption load curve (max 2 years)."""
         return await self._async_get_details(DETAIL_CONSUM, pdl, start, end)
 
     async def async_get_details_production(
         self, pdl: str, start: dt, end: dt
     ) -> DataCollect | None:
-        """Get production details. (max: 7 days)."""
+        """Get production load curve (max 2 years)."""
         return await self._async_get_details(DETAIL_PROD, pdl, start, end)
 
     async def async_get_max_power(self, pdl: str, start: dt, end: dt) -> DataCollect:
@@ -261,46 +449,31 @@ class Enedis:
     async def _async_get_details(
         self, service: Service, pdl: str, start: dt, end: dt
     ) -> DataCollect | None:
-        """Fetch details (max: 7 days)."""
+        """Fetch a load curve over the whole range in one call (max 2 years).
 
-        data: DataCollect | None = None
-        raise_error = False
+        The gateway splits the range into the 7-day chunks Enedis accepts and
+        caches each day. When it hits a quota midway it still answers with the
+        days it has (``PARTIAL_DATA``).
+        """
+        self.last_access = local_now()
+        try:
+            raw = await self.async_request(
+                path=DETAIL_BATCH_PATHS[service].format(pdl=pdl),
+                params={
+                    "start": start.strftime("%Y-%m-%d"),
+                    "end": end.strftime("%Y-%m-%d"),
+                    "use_cache": "true",
+                },
+            )
+        except LimitReached:
+            # Let the caller back off (ThrottlingError.next_access_time).
+            raise
+        except EnedisException as error:
+            logger.error(error)
+            return None
 
-        for interval in list(self.date_range(start, end, 7)):
-            start, end = interval
-            response: DataCollect | None = None
-            try:
-                if raise_error is False:
-                    response = _validate(
-                        DataCollect,
-                        await self.async_fetch_datas(service, pdl, start, end),
-                    )
-            except LimitReached as error:
-                # Quota/throttling errors apply to every remaining chunk too,
-                # so let the caller see them (e.g. to back off until
-                # ThrottlingError.next_access_time) instead of swallowing them.
-                # Whatever chunks already succeeded this call are attached to
-                # the exception so the caller can still persist that partial
-                # progress instead of discarding it and re-requesting the
-                # same full range (and hitting the same quota wall) next time.
-                error.partial_data = data
-                raise
-            except EnedisException as error:
-                raise_error = True
-                logger.error(error)
-
-            if response is None:
-                continue
-
-            new_data = response.meter_reading.interval_reading
-            if not new_data:
-                continue
-            elif data is None:
-                data = response
-            else:
-                data.meter_reading.interval_reading.extend(new_data)
-
-        return data
+        data = _validate(DataCollect, raw)
+        return data if data.meter_reading.interval_reading else None
 
     @staticmethod
     def date_range(start: dt, end: dt, intv: int) -> Generator[tuple[dt, dt], dt, None]:

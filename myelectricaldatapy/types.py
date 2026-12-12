@@ -22,6 +22,8 @@ from pydantic import (
     model_validator,
 )
 
+from .formats import measure_from_2026
+
 # type Subscription = Literal["hphc", "tempo", "standard"]
 type ProductionCollect = Literal["production_load_curve", "daily_production"]
 type ConsumptionCollect = Literal["consumption_load_curve", "daily_consumption"]
@@ -147,10 +149,14 @@ class Identity(_ApiModel):
 
 
 class IdentityResponse(_ApiModel):
-    """Identity payload."""
+    """Identity payload (``/enedis/customer``).
 
-    customer_id: int
-    identity: Identity
+    The v2 gateway serves the Enedis Data Connect 2026 identity as is (no v5
+    conversion), so the legacy fields are optional and every other key is kept.
+    """
+
+    customer_id: int | str | None = None
+    identity: Identity | None = None
 
 
 class UsagePointAddress(_ApiModel):
@@ -230,7 +236,18 @@ class MeterReading(_ApiModel):
 
 
 class DataCollect(_ApiModel):
+    """Measure payload: ``meter_reading.interval_reading[]``.
+
+    Also accepts the Enedis Data Connect 2026 shape (``grandeur[].points[]``)
+    served by the v2 gateway, converted on validation.
+    """
+
     meter_reading: MeterReading
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_2026(cls, data: Any) -> Any:
+        return measure_from_2026(data)
 
 
 class EcowattDay(_ApiModel):
@@ -240,7 +257,7 @@ class EcowattDay(_ApiModel):
 
 
 class TempoDays(_ApiModel):
-    """``rte/tempo/days`` payload: remaining days per colour before year end."""
+    """Tempo days remaining per colour in the current season."""
 
     blue: int = 0
     white: int = 0

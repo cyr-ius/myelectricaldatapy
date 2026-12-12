@@ -1,6 +1,31 @@
 # myelectricaldatapy
 
-Fetch Enedis Linky data from myelectricaldata.fr (enedisgateway.tech)
+Fetch Enedis Linky data from the MyElectricalData v2 API
+(https://www.v2.myelectricaldata.fr).
+
+## Authentication
+
+The v2 API uses OAuth 2.0 (client credentials flow). Get your `client_id`
+and `client_secret` from the "Mon compte" page of MyElectricalData (the secret
+is shown when the account is created and can be regenerated there). The
+library exchanges them for a bearer token on `/api/accounts/token`, caches it,
+and renews it before it expires (30 days) or when it is rejected.
+
+Your PDL must be registered on your MyElectricalData account.
+
+## Data format
+
+The library asks the gateway for the Enedis Data Connect 2026 format
+(`X-MED-Format: 2026`; the legacy v5 format is deprecated) and converts it to
+the models below, so `DataCollect.meter_reading.interval_reading` and
+`CustomerResponse.customer.usage_points` keep their shape.
+
+Load curve timestamps are the **start** of each interval (00:00 covers
+00:00-00:30): the gateway already moves the Enedis end-of-interval stamps back.
+
+Off-peak hours come from the Enedis contract (`comptage`); when Enedis does
+not provide them, the off-peak hours set on the PDL in your MyElectricalData
+account are used.
 
 ## Install
 
@@ -27,7 +52,8 @@ from myelectricaldatapy import Enedis, EnedisByPDL, EnedisException
 - `EnedisByPDL` : higher level helper that aggregates every piece of
   information for a single delivery point (PDL) and computes analytics.
 - `EnedisException` : base exception. Every library error
-  (`HttpRequestError`, `LimitReached`, `PayloadError`,
+  (`AuthenticationError`, `HttpRequestError`, `LimitReached`,
+  `ThrottlingError`, `PayloadError`,
   `TimeoutExceededError`, `AnalyticsError`) derives from it.
 
 All payloads are validated and returned as [pydantic](https://docs.pydantic.dev)
@@ -36,38 +62,47 @@ models (`Contract`, `UsagePoint`, `DataCollect`, `TempoDays`, `Prices`, ...).
 ## `Enedis`
 
 ```python
-Enedis(token: str, session: ClientSession | None = None, timeout: int = 30)
+Enedis(
+    client_id: str,
+    client_secret: str,
+    session: ClientSession | None = None,
+    timeout: int = 30,
+    base_url: str = "https://www.v2.myelectricaldata.fr/api",
+)
 ```
 
-| Method                                                       | Description                         |
-| ------------------------------------------------------------ | ----------------------------------- |
-| `async_fetch_datas(service, pdl, start=None, end=None)`      | Raw call to any service             |
-| `async_valid_access(pdl)` / `async_has_access(pdl)`          | Access / quota status               |
-| `async_get_contract(pdl)` / `async_get_contracts(pdl)`       | Contract(s)                         |
-| `async_get_address(pdl)` / `async_get_addresses(pdl)`        | Address(es)                         |
-| `async_get_identity(pdl)`                                    | Identity                            |
-| `async_get_daily_consumption(pdl, start, end)`               | Daily consumption (max 1095 days)   |
-| `async_get_daily_production(pdl, start, end)`                | Daily production (max 1095 days)    |
-| `async_get_details_consumption(pdl, start, end)`             | Load curve consumption (max 7 days) |
-| `async_get_details_production(pdl, start, end)`              | Load curve production (max 7 days)  |
-| `async_get_max_power(pdl, start, end)`                       | Max power                           |
-| `async_get_ecowatt(start=None, end=None)`                    | Ecowatt forecast                    |
-| `async_get_tempo(start=None, end=None)`                      | Tempo day colors on a range         |
-| `async_get_tempo_days()`                                     | Tempo calendar                      |
-| `async_get_tempo_prices()`                                   | Tempo prices                        |
-| `async_has_offpeak(pdl)` / `async_check_offpeak(pdl, start)` | Off-peak helpers                    |
-| `async_close()`                                              | Close the aiohttp session           |
+| Method                                                       | Description                          |
+| ------------------------------------------------------------ | ------------------------------------ |
+| `async_fetch_datas(service, pdl, start=None, end=None)`      | Raw call to any Enedis service       |
+| `async_get_pdls()`                                           | PDL registered on the account        |
+| `async_valid_access(pdl)` / `async_has_access(pdl)`          | PDL registered and active            |
+| `async_get_contract(pdl)` / `async_get_contracts(pdl)`       | Contract(s)                          |
+| `async_get_address(pdl)` / `async_get_addresses(pdl)`        | Address(es)                          |
+| `async_get_identity(pdl)`                                    | Identity                             |
+| `async_get_daily_consumption(pdl, start, end)`               | Daily consumption (max 1095 days)    |
+| `async_get_daily_production(pdl, start, end)`                | Daily production (max 1095 days)     |
+| `async_get_details_consumption(pdl, start, end)`             | Load curve consumption (max 2 years) |
+| `async_get_details_production(pdl, start, end)`              | Load curve production (max 2 years)  |
+| `async_get_max_power(pdl, start, end)`                       | Max power                            |
+| `async_get_ecowatt(start=None, end=None)`                    | Ecowatt signals per local day        |
+| `async_get_tempo(start=None, end=None)`                      | Tempo day colors on a range          |
+| `async_get_tempo_days()`                                     | Tempo days left in the season        |
+| `async_get_tempo_prices(provider="EDF")`                     | Tempo prices from the offers list    |
+| `async_has_offpeak(pdl)` / `async_check_offpeak(pdl, start)` | Off-peak helpers                     |
+| `async_close()`                                              | Close the aiohttp session            |
 
 ## `EnedisByPDL`
 
 ```python
 EnedisByPDL(
     pdl: str,
-    token: str,
+    client_id: str,
+    client_secret: str,
     subscription: str = "standard",   # "standard" | "hphc" | "tempo"
     session: ClientSession | None = None,
     timeout: int = 30,
     timezone: tzinfo | None = None,
+    base_url: str = "https://www.v2.myelectricaldata.fr/api",
 )
 ```
 
@@ -105,7 +140,9 @@ application is actually configured for (e.g. Home Assistant's
 the reported times:
 
 ```python
-api = EnedisByPDL(pdl=PDL, token=TOKEN, timezone=ZoneInfo("Europe/Paris"))
+api = EnedisByPDL(
+    pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, timezone=ZoneInfo("Europe/Paris")
+)
 ```
 
 Alternatively, set it once globally for every instance:
@@ -125,12 +162,13 @@ from datetime import timedelta
 from myelectricaldatapy import DETAIL_CONSUM, EnedisByPDL, EnedisException
 from myelectricaldatapy.tz import local_now
 
-TOKEN = "012345"
-PDL = "012345012345"
+CLIENT_ID = "cli_xxxxxxxx"
+CLIENT_SECRET = "xxxxxxxx"
+PDL = "01234567890123"
 
 
 async def main() -> None:
-    api = EnedisByPDL(pdl=PDL, token=TOKEN)
+    api = EnedisByPDL(pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
 
     try:
         # Off-peak intervals and per-interval prices are optional.
