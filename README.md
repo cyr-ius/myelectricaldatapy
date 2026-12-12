@@ -181,7 +181,8 @@ async def main() -> None:
     try:
         # Off-peak intervals and per-interval prices are optional. Without
         # prices, consumption is priced with the offer selected for the PDL
-        # on MyElectricalData (subscription included).
+        # on MyElectricalData (subscription included); prices given without
+        # `subscription` take the offer's one (`"subscription": 0` for none).
         # `subscription` is the monthly fee: it is spread over the days of
         # each month and added to every `price` (also given in `subscription`).
         api.set_data_fetch(

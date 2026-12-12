@@ -200,8 +200,19 @@ class EnedisByPDL:
 
     @property
     def consum_prices(self) -> Prices | None:
-        """Consumption prices: the ones given to set_data_fetch, else the offer's."""
-        return self._params.get(ATTR_CONSUM, {}).get(ATTR_PRICES) or self.offer_prices
+        """Consumption prices: the ones given to set_data_fetch, else the offer's.
+
+        Given prices without a subscription take the monthly subscription of
+        the offer selected on MyElectricalData (``subscription=0`` counts none).
+        """
+        prices: Prices | None = self._params.get(ATTR_CONSUM, {}).get(ATTR_PRICES)
+        if prices is None:
+            return self.offer_prices
+        if prices.subscription is None and self.offer is not None:
+            return prices.model_copy(
+                update={"subscription": self.offer.subscription_price}
+            )
+        return prices
 
     @property
     def stats(self) -> dict[str, Any]:
