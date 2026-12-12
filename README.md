@@ -141,7 +141,10 @@ the reported times:
 
 ```python
 api = EnedisByPDL(
-    pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, timezone=ZoneInfo("Europe/Paris")
+    pdl=PDL,
+    client_id=CLIENT_ID,
+    client_secret=CLIENT_SECRET,
+    timezone=ZoneInfo("Europe/Paris"),
 )
 ```
 
