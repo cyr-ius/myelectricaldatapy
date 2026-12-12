@@ -26,12 +26,18 @@ classifiers = [
 requires-python = ">=3.12"
 dependencies    = [
     "aiohttp>=3.8.1",
-    "pandas>=2.0.2",
     "pydantic>=2.5",
 ]
 
+[project.scripts]
+myelectricaldatapy = "myelectricaldatapy.cli:main"
+
 [project.optional-dependencies]
+analytics = [
+    "pandas>=2.0.2",
+]
 dev = [
+    "pandas>=2.0.2",
     "prek",
     "ruff",
     "yamllint",
@@ -39,7 +45,9 @@ dev = [
     "pytest-asyncio",
     "python-typing-update",
     "typing_extensions",
-    "freezegun"
+    "freezegun",
+    "mypy",
+    "pandas-stubs",
 ]
 
 [project.urls]
@@ -60,6 +68,10 @@ asyncio_mode = "auto"
 force-sort-within-sections = true
 combine-as-imports = true
 split-on-trailing-comma = false
+
+[tool.mypy]
+strict = true
+exclude = ["tests/"]
 
 [[tool.mypy.overrides]]
 module = "yaml"

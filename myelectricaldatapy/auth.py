@@ -36,6 +36,14 @@ TOKEN_EXPIRY_MARGIN = timedelta(minutes=5)
 # quota shared by the gateway (the latter carries ``retry_at``).
 QUOTA_CODES = ("RATE_LIMIT_EXCEEDED", "ENEDIS_RATE_LIMITED")
 
+# Floor of a throttling wait, so a ``Retry-After: 0`` does not hammer the API.
+MIN_RETRY_WAIT = 1.0
+
+
+async def _sleep(delay: float) -> None:
+    """Wait ``delay`` seconds before a retry (patched in tests)."""
+    await asyncio.sleep(delay)
+
 
 def _jwt_expiry(token: str) -> datetime | None:
     """Return the ``exp`` claim of a JWT, without verifying its signature.
@@ -98,8 +106,17 @@ class EnedisAuth:
         client_secret: str,
         timeout: int = 30,
         base_url: str = URL,
+        *,
+        max_retries: int = 0,
+        max_wait: float = 60.0,
     ) -> None:
-        """Init."""
+        """Init.
+
+        ``max_retries`` automatic retries (none by default) are made on
+        throttling with a known short wait, HTTP 429, server errors (5xx),
+        network errors and timeouts; ``max_wait`` caps a single wait, in
+        seconds: a throttling asking to wait longer is raised at once.
+        """
         self.session = session
         self.client_id = client_id
         self.client_secret = client_secret
@@ -107,6 +124,8 @@ class EnedisAuth:
         self.base_url = base_url.rstrip("/")
         self.access_token: str | None = None
         self.token_expires_at: datetime | None = None
+        self.max_retries = max(int(max_retries), 0)
+        self.max_wait = float(max_wait)
         self._token_lock = asyncio.Lock()
 
     @property
@@ -156,7 +175,57 @@ class EnedisAuth:
             return self.access_token
 
     async def async_request(self, path: str, method: str = "get", **kwargs: Any) -> Any:
-        """Send an authenticated request and return the payload ``data``."""
+        """Send an authenticated request and return the payload ``data``.
+
+        Transient failures are retried up to ``max_retries`` times.
+        """
+        retry = 0
+        while True:
+            try:
+                return await self._async_request_once(path, method, **kwargs)
+            except EnedisException as error:
+                if (
+                    retry >= self.max_retries
+                    or (delay := self._retry_delay(error, retry)) is None
+                ):
+                    raise
+                retry += 1
+                logger.warning(
+                    "%s on %s (%s), retry %s/%s in %.1fs",
+                    type(error).__name__,
+                    path,
+                    error,
+                    retry,
+                    self.max_retries,
+                    delay,
+                )
+                await _sleep(delay)
+
+    def _backoff(self, retry: int) -> float:
+        """Return the exponential backoff (1s, 2s, 4s...) of a retry."""
+        return float(min(2.0**retry, self.max_wait))
+
+    def _retry_delay(self, error: EnedisException, retry: int) -> float | None:
+        """Return how long to wait before retrying ``error``, None to give up."""
+        if isinstance(error, ThrottlingError):
+            if (retry_after := error.retry_after) is not None:
+                if retry_after > self.max_wait:
+                    return None
+                return max(retry_after, MIN_RETRY_WAIT)
+            if error.status == 429:
+                return self._backoff(retry)
+            # e.g. the daily quota: waiting a few seconds will not help.
+            return None
+        if isinstance(error, (AuthenticationError, LimitReached, PayloadError)):
+            return None
+        if isinstance(error, (HttpRequestError, TimeoutExceededError)):
+            return self._backoff(retry)
+        if error.status is not None and error.status >= 500:
+            return self._backoff(retry)
+        return None
+
+    async def _async_request_once(self, path: str, method: str, **kwargs: Any) -> Any:
+        """Send an authenticated request, renewing a rejected token once."""
         for attempt in range(2):
             token = await self.async_get_token(force=attempt > 0)
             headers = dict(kwargs.get("headers") or {})
@@ -196,7 +265,7 @@ class EnedisAuth:
                 )
                 contents = await response.read()
                 response.raise_for_status()
-        except (TimeoutError, asyncio.CancelledError) as error:
+        except TimeoutError as error:
             raise TimeoutExceededError(
                 "Timeout occurred while connecting to MyElectricalData."
             ) from error
@@ -208,15 +277,17 @@ class EnedisAuth:
                 body = {"message": message}
             detail = _error_detail(body)
             if error.status in (401, 403):
-                raise AuthenticationError(detail) from error
+                raise AuthenticationError(detail, status=error.status) from error
             if error.status == 429:
                 headers: Mapping[str, str] = error.headers or {}
                 raise ThrottlingError(
-                    detail, next_access_time=headers.get("Retry-After")
+                    detail,
+                    next_access_time=headers.get("Retry-After"),
+                    status=error.status,
                 ) from error
             if error.status == 409:
-                raise LimitReached(detail) from error
-            raise EnedisException(detail) from error
+                raise LimitReached(detail, status=error.status) from error
+            raise EnedisException(detail, status=error.status) from error
         except (ClientError, socket.gaierror) as error:
             raise HttpRequestError(
                 "Error occurred while communicating with MyElectricalData."

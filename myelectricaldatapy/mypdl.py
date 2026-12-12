@@ -1,16 +1,17 @@
 """Class for my PDL."""
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime as dt, timedelta, tzinfo as _tzinfo
 import logging
 import re
-from typing import Any, Literal
+from types import TracebackType
+from typing import Any, Literal, Self
+import warnings
 
 from aiohttp import ClientSession
 from pydantic import BaseModel, ValidationError
 
-from .analytics import EnedisAnalytics
 from .api import Enedis
 from .auth import URL
 from .const import (
@@ -42,10 +43,12 @@ from .types import (
     EnergyOffer,
     Mode,
     Prices,
+    ServiceName,
     Subscription,
     TempoDays,
     TempoMapping,
     UsagePoint,
+    UsageStats,
 )
 from .tz import as_local, local_now, set_local_timezone
 
@@ -65,10 +68,13 @@ class EnedisByPDL:
 
     This class allows you to obtain information specific to a connection point.
 
-    The "set_collect" function allows you to specify the collection parameters from Enedis
-    The "_async_fetch_data" function allows you to perform the calculations
+    The "set_data_fetch" function allows you to specify the collection parameters
+    The "async_update" (or "async_refresh_collects") function fetches the data
     The result is displayed in the property: stats
-    y"""
+
+    Usable as an async context manager: a session created by the library is
+    closed on exit, a session given by the caller is left open.
+    """
 
     def __init__(
         self,
@@ -80,6 +86,8 @@ class EnedisByPDL:
         timeout: int = 30,
         timezone: _tzinfo | None = None,
         base_url: str = URL,
+        max_retries: int = 0,
+        max_wait: float = 60.0,
     ) -> None:
         """Initialize.
 
@@ -90,9 +98,21 @@ class EnedisByPDL:
             Assistant's hass.config.time_zone / dt_util.get_default_time_zone()).
             Defaults to the host machine's timezone, which has no reason to
             match the consuming application's configured timezone.
+
+        max_retries / max_wait: retries of throttled requests and the longest
+            wait (seconds) accepted between them.
         """
+        self._owns_session = session is None
         session = ClientSession() if session is None else session
-        self._api: Enedis = Enedis(client_id, client_secret, session, timeout, base_url)
+        self._api: Enedis = Enedis(
+            client_id,
+            client_secret,
+            session,
+            timeout,
+            base_url,
+            max_retries=max_retries,
+            max_wait=max_wait,
+        )
         self.pdl = pdl
         self._timezone = timezone
         self._connected: bool = False
@@ -112,13 +132,53 @@ class EnedisByPDL:
         self._update_lock = asyncio.Lock()
         self.last_refresh: date | None = None
         self.max_power: DataCollect | None = None
-        self.tempo_historics: TempoMapping | None = None
+        self._stats_cache: dict[str, Any] | None = None
+        self._tempo_historics: TempoMapping | None = None
         self.tempo_days: TempoDays | None = None
         self.tempo_prices: Prices | None = None
-        self.offer: EnergyOffer | None = None
+        self._offer: EnergyOffer | None = None
+        self.usage_stats: UsageStats | None = None
 
         if timezone is not None:
             set_local_timezone(timezone)
+
+    async def __aenter__(self) -> Self:
+        """Enter the context manager."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the session if the library created it."""
+        if self._owns_session:
+            await self.async_close()
+
+    @property
+    def offer(self) -> EnergyOffer | None:
+        """Offer selected for the PDL on MyElectricalData."""
+        return self._offer
+
+    @offer.setter
+    def offer(self, value: EnergyOffer | None) -> None:
+        self._offer = value
+        self._invalidate_stats()
+
+    @property
+    def tempo_historics(self) -> TempoMapping | None:
+        """Tempo colour per day."""
+        return self._tempo_historics
+
+    @tempo_historics.setter
+    def tempo_historics(self, value: TempoMapping | None) -> None:
+        self._tempo_historics = value
+        self._invalidate_stats()
+
+    def _invalidate_stats(self) -> None:
+        """Drop the cached statistics: one of their inputs changed."""
+        self._stats_cache = None
 
     @property
     def is_connected(self) -> bool:
@@ -216,7 +276,22 @@ class EnedisByPDL:
 
     @property
     def stats(self) -> dict[str, Any]:
-        """Statistics."""
+        """Statistics, computed once until their inputs change."""
+        if self._stats_cache is None:
+            self._stats_cache = self._compute_stats()
+        return self._stats_cache
+
+    def _compute_stats(self) -> dict[str, Any]:
+        """Compute the statistics of every collected mode."""
+        # Imported here: pandas is optional and only needed for the stats.
+        try:
+            from .analytics import EnedisAnalytics
+        except ImportError as error:
+            raise ImportError(
+                "EnedisByPDL.stats needs pandas: "
+                'pip install "myelectricaldatapy[analytics]"'
+            ) from error
+
         stats: dict[str, Any] = {}
         for mode, params in self._params.items():
             data = params.get("data", [])
@@ -262,6 +337,37 @@ class EnedisByPDL:
         self.tempo_days = None
         self.tempo_prices = None
         self.offer = None
+        self._invalidate_stats()
+
+    def _has_pending_fetches(self) -> bool:
+        """Return True when the next update has data to fetch."""
+        return (
+            (
+                self.has_collected is False
+                and (
+                    self.contract is None or self.address is None or self.offer is None
+                )
+            )
+            or (self.ecowatt is None and self.has_ecowatt_subscription)
+            or (self.max_power is None and self.has_maxpower_subscription)
+            or (
+                self.has_tempo_subscription
+                and (
+                    self.tempo_historics is None
+                    or self.tempo_prices is None
+                    or self.tempo_days is None
+                )
+            )
+            or (self.has_parameters and self.has_collected is False)
+        )
+
+    async def _async_update_usage_stats(self) -> None:
+        """Read the API quotas of the account; a failure is only logged."""
+        try:
+            self.usage_stats = await self._api.async_get_usage_stats()
+        except EnedisException as error:
+            logger.warning("Could not read the API quotas: %s", error)
+            self.usage_stats = None
 
     async def async_update(self, force_refresh: bool = False) -> None:
         """Update data."""
@@ -271,72 +377,102 @@ class EnedisByPDL:
     async def _async_update(self, force_refresh: bool = False) -> None:
         """Update data (serialized by async_update's lock)."""
 
-        start = local_now() - timedelta(days=1095)
-        end = local_now() + timedelta(days=1)
-
         if force_refresh or self._cache_is_stale():
             self._reset_daily_cache()
 
         try:
             self.access = await self._api.async_valid_access(self.pdl)
             if self.access is not None and self.access.quota_reached:
-                detail = self.access.information or "Quota reached"
-                raise LimitReached(409, {"detail": detail})
+                raise LimitReached(self.access.information or "Quota reached")
 
             if self.is_connected is False:
-                raise EnedisException(200, {"detail": "Api access not valid"})
+                raise EnedisException("Api access not valid")
 
-            if self.contract is None and self.has_collected is False:
-                try:
-                    self.contract = await self._api.async_get_contract(self.pdl)
-                    self.offpeak_intervals = self._api.offpeaks
-                except EnedisException as error:
-                    logger.warning(error)
-
-            if self.address is None and self.has_collected is False:
-                try:
-                    self.address = await self._api.async_get_address(self.pdl)
-                except EnedisException as error:
-                    logger.warning(error)
-
-            if self.offer is None and self.has_collected is False:
-                try:
-                    self.offer = await self._api.async_get_selected_offer(self.pdl)
-                except EnedisException as error:
-                    logger.warning(error)
-
-            if self.ecowatt is None and self.has_ecowatt_subscription:
-                self.ecowatt = await self._api.async_get_ecowatt(start, end)
-
-            if self.max_power is None and self.has_maxpower_subscription:
-                self.max_power = await self._api.async_get_max_power(
-                    self.pdl, start, end
+            await self._async_update_usage_stats()
+            if (
+                self.usage_stats is not None
+                and self.usage_stats.cached_remaining == 0
+                and self._has_pending_fetches()
+            ):
+                raise LimitReached(
+                    "Daily API quota reached "
+                    f"({self.usage_stats.cached_requests}/"
+                    f"{self.usage_stats.cached_limit} requests on "
+                    f"{self.usage_stats.date.isoformat()})"
                 )
 
-            if self.tempo_historics is None and self.has_tempo_subscription:
-                start = local_now() - timedelta(days=1095)
-                end = local_now() + timedelta(days=1)
-                self.tempo_historics = await self._api.async_get_tempo(start, end)
-
-            if self.tempo_prices is None and self.has_tempo_subscription:
-                if self.offer is not None and self.offer.offer_type == "TEMPO":
-                    self.tempo_prices = self.offer_prices
-                else:
-                    self.tempo_prices = await self._api.async_get_tempo_prices(
-                        power_kva=self.power_kva
-                    )
-
-            if self.tempo_days is None and self.has_tempo_subscription:
-                self.tempo_days = await self._api.async_get_tempo_days()
+            await self._async_update_items()
 
             if self.has_parameters and self.has_collected is False:
-                await self._async_fetch_data()
+                await self.async_refresh_collects()
                 self.last_refresh = local_now()
 
-        except EnedisException as error:
-            raise error from error
         finally:
             self.last_access = local_now()
+            self._invalidate_stats()
+
+    async def _async_logged[T](self, call: Awaitable[T]) -> T | None:
+        """Await an optional item: its failure is only logged."""
+        try:
+            return await call
+        except EnedisException as error:
+            logger.warning(error)
+            return None
+
+    async def _async_update_items(self) -> None:
+        """Fetch the independent items of the PDL concurrently.
+
+        Contract, address and offer failures are only logged. The first error
+        of the other items (ecowatt, max power, tempo) is raised once every
+        successful result has been kept.
+        """
+        start = local_now() - timedelta(days=1095)
+        end = local_now() + timedelta(days=1)
+
+        calls: dict[str, Awaitable[Any]] = {}
+        if self.has_collected is False:
+            if self.contract is None:
+                calls["contract"] = self._async_logged(
+                    self._api.async_get_contract(self.pdl)
+                )
+            if self.address is None:
+                calls["address"] = self._async_logged(
+                    self._api.async_get_address(self.pdl)
+                )
+            if self.offer is None:
+                calls["offer"] = self._async_logged(
+                    self._api.async_get_selected_offer(self.pdl)
+                )
+        if self.ecowatt is None and self.has_ecowatt_subscription:
+            calls["ecowatt"] = self._api.async_get_ecowatt(start, end)
+        if self.max_power is None and self.has_maxpower_subscription:
+            calls["max_power"] = self._api.async_get_max_power(self.pdl, start, end)
+        if self.has_tempo_subscription:
+            if self.tempo_historics is None:
+                calls["tempo_historics"] = self._api.async_get_tempo(start, end)
+            if self.tempo_days is None:
+                calls["tempo_days"] = self._api.async_get_tempo_days()
+
+        results = await asyncio.gather(*calls.values(), return_exceptions=True)
+        error: BaseException | None = None
+        for name, result in zip(calls, results, strict=True):
+            if isinstance(result, BaseException):
+                error = error or result
+            elif result is not None:
+                setattr(self, name, result)
+                if name == "contract":
+                    self.offpeak_intervals = result.offpeak_intervals
+        if error is not None:
+            raise error
+
+        # Tempo prices depend on the contract (power) and the offer.
+        if self.tempo_prices is None and self.has_tempo_subscription:
+            if self.offer is not None and self.offer.offer_type == "TEMPO":
+                self.tempo_prices = self.offer_prices
+            else:
+                self.tempo_prices = await self._api.async_get_tempo_prices(
+                    power_kva=self.power_kva
+                )
 
     def set_ecowatt_subscription(self, activate: bool = False) -> None:
         """Enable or Disable Ecowatt Subscription."""
@@ -351,6 +487,7 @@ class EnedisByPDL:
         if isinstance(intervals, list):
             self.offpeak_intervals = intervals
             self._params[mode].update({ATTR_INTERVALS: intervals})
+            self._invalidate_stats()
 
     def _set_prices(self, mode: Mode, prices: Prices | Mapping[str, Any]) -> None:
         """Set prices."""
@@ -363,6 +500,7 @@ class EnedisByPDL:
             return
 
         self._params[mode].update({ATTR_PRICES: model})
+        self._invalidate_stats()
 
     def _set_cumsum(
         self,
@@ -378,10 +516,11 @@ class EnedisByPDL:
             return
 
         self._params[mode].update({f"cum_{form}".lower(): model})
+        self._invalidate_stats()
 
     def set_data_fetch(
         self,
-        service: EnergyCollect,
+        service: EnergyCollect | ServiceName,
         start: dt | None = None,
         end: dt | None = None,
         intervals: list[tuple[str, str]] | None = None,
@@ -454,13 +593,32 @@ class EnedisByPDL:
 
         self._convert_kwh = convert_kwh
         self.has_parameters = True
+        self._invalidate_stats()
 
     async def _async_fetch_data(self) -> None:
-        """Fetch data.
+        """Deprecated alias of :meth:`async_refresh_collects`."""
+        warnings.warn(
+            "EnedisByPDL._async_fetch_data is deprecated, "
+            "use async_refresh_collects instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        await self.async_refresh_collects()
 
-        It is necessary to value the initial data via the method: set_data_fetch.
-        The execution of this method updates the property: stats.
+    async def async_refresh_collects(self) -> None:
+        """Fetch the data collects set with :meth:`set_data_fetch`.
+
+        Ranges already fetched (since they were set or the daily cache reset)
+        are not requested again. The execution of this method updates the
+        property: stats.
         """
+        try:
+            await self._async_refresh_collects()
+        finally:
+            self._invalidate_stats()
+
+    async def _async_refresh_collects(self) -> None:
+        """Fetch the pending data collects."""
 
         for mode, attr in self._params.items():
             if attr.get(_COLLECTED):

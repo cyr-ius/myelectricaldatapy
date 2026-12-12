@@ -3,8 +3,8 @@
 from collections.abc import Generator
 from datetime import UTC, date, datetime as dt, timedelta
 import logging
-import re
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from aiohttp import ClientSession
 from pydantic import BaseModel, ValidationError
@@ -13,6 +13,7 @@ from .auth import URL, EnedisAuth
 from .const import DAILY_CONSUM, DAILY_PROD, DETAIL_CONSUM, DETAIL_PROD
 from .exceptions import EnedisException, LimitReached, PayloadError
 from .formats import (
+    _consumption_contract,
     address_from_2026,
     contract_from_2026,
     identity_from_2026,
@@ -29,12 +30,15 @@ from .types import (
     EnergyOffer,
     EnergyProvider,
     IdentityResponse,
+    Pdl,
     Prices,
     Service,
+    ServiceName,
     TempoDays,
     TempoMapping,
     TempoResponse,
     UsagePoint,
+    UsageStats,
 )
 from .tz import as_local, get_local_timezone, local_now
 
@@ -97,7 +101,14 @@ def _validate_items[ModelT: BaseModel](model: type[ModelT], raw: Any) -> list[Mo
 
 
 class Enedis:
-    """Enedis API."""
+    """Enedis API.
+
+    Usable as an async context manager: a session created by the library is
+    closed on exit, a session given by the caller is left open::
+
+        async with Enedis(client_id, client_secret) as api:
+            await api.async_get_pdls()
+    """
 
     def __init__(
         self,
@@ -106,23 +117,53 @@ class Enedis:
         session: ClientSession | None = None,
         timeout: int = 30,
         base_url: str = URL,
+        max_retries: int = 0,
+        max_wait: float = 60.0,
     ) -> None:
         """Initialize.
 
         client_id / client_secret: the OAuth 2.0 credentials shown in the
             "Mon compte" page of MyElectricalData.
+        max_retries / max_wait: retries of throttled requests and the longest
+            wait (seconds) accepted between them, see :class:`EnedisAuth`.
         """
 
-        session = session or ClientSession()
-        self.auth = EnedisAuth(session, client_id, client_secret, timeout, base_url)
+        self._owns_session = session is None
+        session = ClientSession() if session is None else session
+        self.auth = EnedisAuth(
+            session,
+            client_id,
+            client_secret,
+            timeout,
+            base_url,
+            max_retries=max_retries,
+            max_wait=max_wait,
+        )
         self.async_request = self.auth.async_request
+        # Off-peak ranges of the last contract read, whatever its PDL. Kept
+        # for backward compatibility: prefer the per-PDL ``_offpeaks``.
         self.offpeaks: list[tuple[str, str]] = []
-        self._pdls: list[dict[str, Any]] | None = None
+        self._offpeaks: dict[str, list[tuple[str, str]]] = {}
+        self._pdls: list[Pdl] | None = None
         self.last_access: date | None = None
+
+    async def __aenter__(self) -> Self:
+        """Enter the context manager."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the session if the library created it."""
+        if self._owns_session:
+            await self.async_close()
 
     async def async_fetch_datas(
         self,
-        service: Service,
+        service: Service | ServiceName,
         pdl: str,
         start: dt | None = None,
         end: dt | None = None,
@@ -135,7 +176,7 @@ class Enedis:
         daily no-cache quota.
         """
 
-        if service == "valid_access":
+        if service == ServiceName.VALID_ACCESS:
             return (await self.async_valid_access(pdl)).model_dump()
         if (template := SERVICE_PATHS.get(service)) is None:
             raise EnedisException(f"Unknown service: {service}")
@@ -147,13 +188,24 @@ class Enedis:
             params["end"] = end.strftime("%Y-%m-%d")
         return await self.async_request(path=template.format(pdl=pdl), params=params)
 
-    async def async_get_pdls(self) -> list[dict[str, Any]]:
+    async def async_get_pdls(self) -> list[Pdl]:
         """Return the delivery points (PDL) registered on the account."""
         data = await self.async_request(path="/pdl")
         if not isinstance(data, list):
             raise PayloadError(f"Unexpected PDL list from MyElectricalData: {data}")
-        self._pdls = [pdl for pdl in data if isinstance(pdl, dict)]
+        self._pdls = _validate_items(Pdl, data)
         return self._pdls
+
+    async def _async_find_pdl(self, pdl: str) -> Pdl | None:
+        """PDL ``pdl`` of the account, from the last list read if any."""
+        pdls = self._pdls if self._pdls is not None else await self.async_get_pdls()
+        return next((item for item in pdls if item.usage_point_id == pdl), None)
+
+    async def async_get_usage_stats(self) -> UsageStats:
+        """Return the daily API quotas of the account and their current usage."""
+        return _validate(
+            UsageStats, await self.async_request(path="/accounts/usage-stats")
+        )
 
     async def async_valid_access(self, pdl: str) -> AccessResponse:
         """Return valid access.
@@ -164,11 +216,11 @@ class Enedis:
         """
         self.last_access = local_now()
         for item in await self.async_get_pdls():
-            if item.get("usage_point_id") == pdl:
-                active = item.get("is_active", True) is True
+            if item.usage_point_id == pdl:
+                active = item.is_active is True
                 return AccessResponse(
                     valid=active,
-                    information=item.get("name")
+                    information=item.name
                     if active
                     else "PDL is disabled on MyElectricalData",
                 )
@@ -194,21 +246,36 @@ class Enedis:
                 contract = usage_point.contracts
         if contract is not None and not contract.offpeak_hours:
             contract.offpeak_hours = await self._async_pdl_offpeak_hours(pdl)
-        if contract and contract.offpeak_hours:
-            self.offpeaks = re.findall("(?:(\\w+)-(\\w+))+", contract.offpeak_hours)
+        if contract is not None:
+            self._offpeaks[pdl] = contract.offpeak_intervals
+            if self._offpeaks[pdl]:
+                self.offpeaks = self._offpeaks[pdl]
         return contract
 
     async def _async_pdl_offpeak_hours(self, pdl: str) -> str | None:
         """Off-peak hours set on the PDL of the MyElectricalData account."""
         try:
-            pdls = self._pdls if self._pdls is not None else await self.async_get_pdls()
+            item = await self._async_find_pdl(pdl)
         except EnedisException as error:
             logger.debug("Could not read the PDL settings: %s", error)
             return None
-        for item in pdls:
-            if item.get("usage_point_id") == pdl:
-                return offpeak_hours_text(item.get("offpeak_hours"))
-        return None
+        return offpeak_hours_text(item.offpeak_hours) if item is not None else None
+
+    async def async_get_contact(self, pdl: str) -> dict[str, Any]:
+        """Return the contact data of the customer of ``pdl``.
+
+        No schema is known for it: the gateway payload is returned as is. A
+        Data Connect 2026 list of contract situations gives the consumption
+        one.
+        """
+        raw = await self.async_fetch_datas(ServiceName.CONTACT, pdl)
+        if isinstance(raw, list) and any(isinstance(item, dict) for item in raw):
+            raw = _consumption_contract(raw)
+        if not isinstance(raw, dict):
+            raise PayloadError(
+                f"Unexpected contact payload from MyElectricalData: {raw}"
+            )
+        return raw
 
     async def async_get_contracts(self, pdl: str) -> CustomerResponse:
         """Return all contracts information."""
@@ -363,15 +430,8 @@ class Enedis:
 
         ``None`` when no offer is selected or it is not in the catalogue.
         """
-        pdls = self._pdls if self._pdls is not None else await self.async_get_pdls()
-        offer_id = next(
-            (
-                item.get("selected_offer_id")
-                for item in pdls
-                if item.get("usage_point_id") == pdl
-            ),
-            None,
-        )
+        item = await self._async_find_pdl(pdl)
+        offer_id = item.selected_offer_id if item is not None else None
         if not offer_id:
             return None
         if (offer := await self.async_get_offer(offer_id)) is None:
@@ -452,20 +512,24 @@ class Enedis:
             logger.debug("Unexpected ecowatt payload: %s (%s)", raw, error)
             return {}
 
+    async def async_get_offpeaks(self, pdl: str) -> list[tuple[str, str]]:
+        """Off-peak ranges of the contract of ``pdl`` (read once)."""
+        if pdl not in self._offpeaks:
+            await self.async_get_contract(pdl)
+        return self._offpeaks.get(pdl, [])
+
     async def async_has_offpeak(self, pdl: str) -> bool:
         """Has offpeak hours."""
-        if not self.offpeaks:
-            await self.async_get_contract(pdl)
-        return len(self.offpeaks) > 0
+        return len(await self.async_get_offpeaks(pdl)) > 0
 
     async def async_check_offpeak(self, pdl: str, start: dt) -> bool:
         """Return offpeak status."""
-        if await self.async_has_offpeak(pdl) is True:
+        if offpeaks := await self.async_get_offpeaks(pdl):
             # Off-peak windows are defined in local wall-clock time, so a
             # start given in another timezone must be converted first.
             local_timezone = get_local_timezone()
             start_time = as_local(start).astimezone(local_timezone).time()
-            for range_time in self.offpeaks:
+            for range_time in offpeaks:
                 starting = (
                     dt.strptime(range_time[0], "%HH%M")
                     .replace(tzinfo=local_timezone)
@@ -476,7 +540,11 @@ class Enedis:
                     .replace(tzinfo=local_timezone)
                     .time()
                 )
-                if starting < start_time <= ending:
+                if starting < start_time <= ending or (
+                    # A range crossing midnight (22H00-06H00).
+                    ending < starting
+                    and (start_time > starting or start_time <= ending)
+                ):
                     return True
         return False
 
@@ -525,7 +593,7 @@ class Enedis:
         )
 
     async def _async_get_details(
-        self, service: Service, pdl: str, start: dt, end: dt
+        self, service: Service | ServiceName, pdl: str, start: dt, end: dt
     ) -> DataCollect | None:
         """Fetch a load curve over the whole range in one call (max 2 years).
 

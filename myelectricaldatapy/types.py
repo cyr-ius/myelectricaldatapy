@@ -10,8 +10,9 @@ payloads coming from the API::
 """
 
 from datetime import date
-from enum import IntFlag
-from typing import Annotated, Any, Literal
+from enum import IntFlag, StrEnum
+import re
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -25,6 +26,12 @@ from pydantic import (
 )
 
 from .formats import measure_from_2026
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+# Off-peak ranges of a contract (``"HC (22H00-06H00;12H30-14H00)"``).
+_OFFPEAK_RANGE = re.compile(r"(?:(\w+)-(\w+))+")
 
 # type Subscription = Literal["hphc", "tempo", "standard"]
 type ProductionCollect = Literal["production_load_curve", "daily_production"]
@@ -57,6 +64,25 @@ type Service = (
     ]
     | EnergyCollect
 )
+
+
+class ServiceName(StrEnum):
+    """Service names accepted by :meth:`Enedis.async_fetch_datas`.
+
+    Members are plain strings, so the historical string literals (and the
+    ``DAILY_CONSUM``... constants) remain accepted everywhere.
+    """
+
+    ADDRESSES = "addresses"
+    CONTACT = "contact"
+    CONTRACTS = "contracts"
+    IDENTITY = "identity"
+    DAILY_CONSUMPTION = "daily_consumption"
+    CONSUMPTION_LOAD_CURVE = "consumption_load_curve"
+    DAILY_PRODUCTION = "daily_production"
+    PRODUCTION_LOAD_CURVE = "production_load_curve"
+    DAILY_CONSUMPTION_MAX_POWER = "daily_consumption_max_power"
+    VALID_ACCESS = "valid_access"
 
 
 class _ApiModel(BaseModel):
@@ -199,6 +225,15 @@ class Contract(_ApiModel):
     contract_status: str | None = None
     last_distribution_tariff_change_date: str | None = None
 
+    @property
+    def offpeak_intervals(self) -> list[tuple[str, str]]:
+        """Off-peak ranges parsed from ``offpeak_hours`` (``[("22H00", "06H00")]``)."""
+        if not self.offpeak_hours:
+            return []
+        return [
+            (start, end) for start, end in _OFFPEAK_RANGE.findall(self.offpeak_hours)
+        ]
+
 
 class UsagePointWrapper(_ApiModel):
     """``usage_points[]`` entry bundling a usage point and its contract."""
@@ -257,6 +292,39 @@ class DataCollect(_ApiModel):
     def _from_2026(cls, data: Any) -> Any:
         return measure_from_2026(data)
 
+    def to_dataframe(self) -> "pd.DataFrame":
+        """Return the readings as a pandas DataFrame indexed by date.
+
+        ``date`` is parsed to datetimes and ``value`` to numbers; the other
+        reading fields are kept as columns. Requires pandas
+        (``pip install myelectricaldatapy[analytics]``).
+        """
+        try:
+            import pandas as pd
+        except ImportError as error:  # pragma: no cover - depends on the env
+            raise ImportError(
+                "pandas is required to export the readings: "
+                "pip install myelectricaldatapy[analytics]"
+            ) from error
+
+        rows = [
+            reading.model_dump(exclude_none=True)
+            for reading in self.meter_reading.interval_reading
+        ]
+        frame = pd.DataFrame(rows, columns=None if rows else ["date", "value"])
+        frame["date"] = pd.to_datetime(frame["date"])
+        frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+        return frame.set_index("date")
+
+    def to_csv(self, path_or_buffer: Any = None) -> str | None:
+        """Export the readings as CSV (see :meth:`to_dataframe`).
+
+        Returns the CSV text when ``path_or_buffer`` is ``None``, else writes
+        to it and returns ``None``.
+        """
+        result: str | None = self.to_dataframe().to_csv(path_or_buffer)
+        return result
+
 
 class EcowattDay(_ApiModel):
     value: int
@@ -270,6 +338,42 @@ class TempoDays(_ApiModel):
     blue: int = 0
     white: int = 0
     red: int = 0
+
+
+class UsageStats(_ApiModel):
+    """Daily API quotas of the MyElectricalData account (reset at 00:00 UTC).
+
+    Requests served from the gateway cache and those bypassing it
+    (``use_cache=False``) are counted against two separate quotas.
+    """
+
+    cached_requests: int = 0
+    no_cache_requests: int = 0
+    cached_limit: int
+    no_cache_limit: int
+    date: date
+
+    @property
+    def cached_remaining(self) -> int:
+        """Requests left today in the cached quota."""
+        return max(self.cached_limit - self.cached_requests, 0)
+
+    @property
+    def no_cache_remaining(self) -> int:
+        """Requests left today in the no-cache quota."""
+        return max(self.no_cache_limit - self.no_cache_requests, 0)
+
+
+class Pdl(_ApiModel):
+    """Delivery point (PDL) registered on the MyElectricalData account."""
+
+    usage_point_id: str
+    name: str | None = None
+    is_active: bool = True
+    # Raw value of the gateway: a list (``["22:00-06:00"]``), a mapping or a
+    # string. See ``formats.offpeak_hours_text`` to normalize it.
+    offpeak_hours: Any = None
+    selected_offer_id: str | None = None
 
 
 class EnergyProvider(_ApiModel):
@@ -395,10 +499,12 @@ __all__ = [
     "IsoDate",
     "MeterReading",
     "Mode",
+    "Pdl",
     "Prices",
     "ProductionCollect",
     "ReadingType",
     "Service",
+    "ServiceName",
     "StandardPrice",
     "Subscription",
     "TempoDays",
@@ -409,4 +515,5 @@ __all__ = [
     "UsagePoint",
     "UsagePointAddress",
     "UsagePointWrapper",
+    "UsageStats",
 ]

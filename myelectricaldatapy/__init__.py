@@ -13,6 +13,14 @@ from .exceptions import (
     TimeoutExceededError,
 )
 from .mypdl import EnedisByPDL
+from .simulator import (
+    OfferCost,
+    SelfConsumption,
+    async_compare_offers,
+    compare_offers,
+    parse_offpeak_hours,
+    self_consumption,
+)
 from .types import (
     AccessResponse,
     ConsumptionCollect,
@@ -28,10 +36,12 @@ from .types import (
     IntervalReading,
     MeterReading,
     Mode,
+    Pdl,
     Prices,
     ProductionCollect,
     ReadingType,
     Service,
+    ServiceName,
     StandardPrice,
     Subscription,
     TempoDays,
@@ -40,6 +50,7 @@ from .types import (
     UsagePoint,
     UsagePointAddress,
     UsagePointWrapper,
+    UsageStats,
 )
 from .tz import get_local_timezone, set_local_timezone
 
@@ -65,11 +76,15 @@ __all__ = [
     "LimitReached",
     "MeterReading",
     "Mode",
+    "OfferCost",
     "PayloadError",
+    "Pdl",
     "Prices",
     "ProductionCollect",
     "ReadingType",
+    "SelfConsumption",
     "Service",
+    "ServiceName",
     "StandardPrice",
     "Subscription",
     "TempoDays",
@@ -80,6 +95,11 @@ __all__ = [
     "UsagePoint",
     "UsagePointAddress",
     "UsagePointWrapper",
+    "UsageStats",
+    "async_compare_offers",
+    "compare_offers",
     "get_local_timezone",
+    "parse_offpeak_hours",
+    "self_consumption",
     "set_local_timezone",
 ]

@@ -9,6 +9,14 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import ClientSession
 import pytest
 
+try:
+    # pandas is imported lazily by the library. Import it before any test
+    # freezes the time: its C extensions crash when first loaded under
+    # freezegun.
+    import pandas  # noqa: F401
+except ImportError:  # pragma: no cover - pandas is optional
+    pass
+
 from myelectricaldatapy.types import (
     AccessResponse,
     CustomerResponse,
@@ -19,6 +27,7 @@ from myelectricaldatapy.types import (
     TempoPrice,
     TempoResponse,
     UsagePoint,
+    UsageStats,
 )
 from tests import load_fixture
 
@@ -103,6 +112,16 @@ def mock_enedis(mock_access, mock_ecowatt) -> Generator[AsyncMock, None, None]:
         patch(
             "myelectricaldatapy.Enedis.async_get_tempo_days",
             return_value=TempoDays(blue=0, white=10, red=5),
+        ),
+        patch(
+            "myelectricaldatapy.Enedis.async_get_usage_stats",
+            return_value=UsageStats(
+                cached_requests=1,
+                no_cache_requests=0,
+                cached_limit=500,
+                no_cache_limit=50,
+                date="2023-01-23",
+            ),
         ),
         patch(
             "myelectricaldatapy.Enedis.async_get_selected_offer",
