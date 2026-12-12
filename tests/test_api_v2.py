@@ -210,8 +210,11 @@ async def test_contract_from_2026(api: Enedis) -> None:
     assert api.offpeaks == [("22H00", "06H00")]
 
 
-async def test_contract_offpeak_falls_back_to_pdl_settings(api: Enedis) -> None:
+async def test_contract_offpeak_falls_back_to_pdl_settings(
+    api: Enedis, monkeypatch
+) -> None:
     """Without ``comptage`` the off-peak hours come from the account PDL."""
+    monkeypatch.setattr(tz, "_override_timezone", ZoneInfo("Europe/Paris"))
     api.async_request = _routes(
         **{
             f"/enedis/contract/{PDL}": {**CONTRACT_2026, "comptage": None},
