@@ -13,8 +13,8 @@ jobs:
   tests:
     uses: cyr-ius/.github/.github/workflows/py-tests.yml@v1
 
-  import-without-pandas:
-    name: Import without optional dependencies
+  install-smoke-test:
+    name: Install and import the package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,8 +27,8 @@ jobs:
         run: |
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install .
-      - name: Check pandas is not installed and the package imports
+      - name: Check the package imports and runs
         run: |
-          ! /tmp/venv/bin/python -c "import pandas"
           /tmp/venv/bin/python -c "from myelectricaldatapy import Enedis"
           /tmp/venv/bin/python -m myelectricaldatapy --help
+          /tmp/venv/bin/python -c "from myelectricaldatapy.analytics import EnedisAnalytics; assert EnedisAnalytics([{'date': '2023-03-01', 'value': '1000'}]).get_data_analytics(convertKwh=True)[0]['value'] == 1.0"

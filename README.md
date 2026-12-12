@@ -35,12 +35,8 @@ Use the PIP package manager
 $ pip install myelectricaldatapy
 ```
 
-The statistics of `EnedisByPDL.stats` and `DataCollect.to_dataframe()` need
-pandas, an optional dependency:
-
-```bash
-$ pip install "myelectricaldatapy[analytics]"
-```
+The only dependencies are `aiohttp` and `pydantic`: the analytics, the offers
+simulator and the CSV export are pure Python.
 
 Or manually download and install the last version from github
 
@@ -293,8 +289,8 @@ drawn from it, the self-consumption rate and the self-sufficiency rate.
 
 ```python
 data = await api.async_get_daily_consumption(PDL, start, end)
-df = data.to_dataframe()  # needs pandas
 data.to_csv("consumption.csv")
+text = data.to_csv()  # CSV text when no path is given
 ```
 
 ## Command line

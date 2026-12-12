@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from copy import deepcopy
 from datetime import datetime as dt
+import io
+import subprocess
+import sys
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -21,6 +25,7 @@ from myelectricaldatapy import (
     Subscription,
 )
 from myelectricaldatapy.analytics import EnedisAnalytics
+from myelectricaldatapy.types import DataCollect
 from myelectricaldatapy.tz import LOCAL_TIMEZONE
 
 from .consts import CLIENT_ID, CLIENT_SECRET, PDL
@@ -81,7 +86,7 @@ async def test_daily_consumption_with_subscription(mock_enedis: Mock, session) -
     await api.async_refresh_collects()
     resultat = api.stats["consumption"]
 
-    days = resultat[0]["date"].days_in_month
+    days = monthrange(resultat[0]["date"].year, resultat[0]["date"].month)[1]
     assert resultat[0]["subscription"] == pytest.approx(31.0 / days)
     assert resultat[0]["price"] == pytest.approx(
         resultat[0]["value"] * 0.17 + 31.0 / days
@@ -109,7 +114,7 @@ async def test_hphc_detail_consumption_with_subscription(
     resultat = api.stats["consumption"]
 
     for row in resultat:
-        fee = 24.0 / row["date"].days_in_month / 24
+        fee = 24.0 / monthrange(row["date"].year, row["date"].month)[1] / 24
         rate = 0.17 if row["notes"] == "standard" else 0.18
         assert row["subscription"] == pytest.approx(fee)
         assert row["price"] == pytest.approx(row["value"] * rate + fee)
@@ -148,7 +153,7 @@ async def test_prices_from_selected_offer(mock_enedis: Mock, session) -> None:
 
     assert api.offer is SELECTED_OFFER
     assert api.consum_prices.subscription == 19.88
-    days = resultat[0]["date"].days_in_month
+    days = monthrange(resultat[0]["date"].year, resultat[0]["date"].month)[1]
     assert resultat[0]["price"] == pytest.approx(
         resultat[0]["value"] * 0.2142 + 19.88 / days
     )
@@ -730,3 +735,89 @@ def test_start_date_keeps_first_detail_interval() -> None:
 
     assert len(resultat) == 1
     assert resultat[0]["value"] == 2000
+
+
+def test_analytics_standalone() -> None:
+    """Analytics run on their own, in a fresh interpreter."""
+    code = """
+from zoneinfo import ZoneInfo
+from myelectricaldatapy.analytics import EnedisAnalytics
+rows = EnedisAnalytics(
+    [
+        {"date": "2023-03-01 01:30:00", "value": "1000", "interval_length": "PT30M"},
+        {"date": "2023-03-01 02:00:00", "value": "3000", "interval_length": "PT30M"},
+    ],
+    timezone=ZoneInfo("Europe/Paris"),
+    shift_to_interval_start=False,
+).get_data_analytics(
+    convertKwh=True,
+    intervals=[("01:30:00", "08:00:00")],
+    groupby=True,
+    summary=True,
+    prices={"standard": {"price": 0.2}, "offpeak": {"price": 0.1}},
+)
+assert [(r["notes"], r["value"], r["sum_value"]) for r in rows] == [
+    ("offpeak", 0.5, 0.5),
+    ("offpeak", 1.5, 2.0),
+], rows
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_csv_floats_and_buffer() -> None:
+    """to_csv writes floats once one value is decimal, also into a buffer."""
+    data = DataCollect.model_validate(
+        {
+            "meter_reading": {
+                "interval_reading": [
+                    {
+                        "value": "12",
+                        "date": "2023-03-01 00:00:00",
+                        "interval_length": "PT30M",
+                    },
+                    {
+                        "value": "12.5",
+                        "date": "2023-03-01 00:30:00",
+                        "interval_length": "PT30M",
+                    },
+                ]
+            }
+        }
+    )
+    buffer = io.StringIO()
+    assert data.to_csv(buffer) is None
+    assert buffer.getvalue().splitlines() == [
+        "date,value,interval_length",
+        "2023-03-01 00:00:00,12.0,PT30M",
+        "2023-03-01 00:30:00,12.5,PT30M",
+    ]
+
+
+def test_dst_fall_back_hourly_groups_stay_apart() -> None:
+    """The two passes of the repeated 02:00 hour are two hourly rows."""
+    readings = [
+        {"date": f"2026-10-25 {hour}:00", "value": "1000", "interval_length": "PT30M"}
+        for hour in ("01:00", "01:30", "02:00", "02:30", "02:00", "02:30", "03:00")
+    ]
+    analytics = EnedisAnalytics(
+        readings, timezone=ZoneInfo("Europe/Paris"), shift_to_interval_start=False
+    )
+
+    result = analytics.get_data_analytics(groupby=True, summary=True)
+
+    assert [str(row["date"]) for row in result] == [
+        "2026-10-25 01:00:00+02:00",
+        "2026-10-25 02:00:00+02:00",
+        "2026-10-25 02:00:00+01:00",
+        "2026-10-25 03:00:00+01:00",
+    ]
+    assert [row["value"] for row in result] == [1000.0, 1000.0, 1000.0, 500.0]
+    assert [row["sum_value"] for row in result] == [1000.0, 2000.0, 3000.0, 3500.0]
+
+    # start_date compares instants: winter-time 02:00 keeps only the second pass.
+    winter = dt(2026, 10, 25, 2, 0, tzinfo=ZoneInfo("Europe/Paris"), fold=1)
+    later = analytics.get_data_analytics(groupby=True, start_date=winter)
+    assert [str(row["date"]) for row in later] == [
+        "2026-10-25 02:00:00+01:00",
+        "2026-10-25 03:00:00+01:00",
+    ]

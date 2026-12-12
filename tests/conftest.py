@@ -9,14 +9,6 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import ClientSession
 import pytest
 
-try:
-    # pandas is imported lazily by the library. Import it before any test
-    # freezes the time: its C extensions crash when first loaded under
-    # freezegun.
-    import pandas  # noqa: F401
-except ImportError:  # pragma: no cover - pandas is optional
-    pass
-
 from myelectricaldatapy.types import (
     AccessResponse,
     CustomerResponse,

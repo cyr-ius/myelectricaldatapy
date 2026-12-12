@@ -12,6 +12,7 @@ import warnings
 from aiohttp import ClientSession
 from pydantic import BaseModel, ValidationError
 
+from .analytics import EnedisAnalytics
 from .api import Enedis
 from .auth import URL
 from .const import (
@@ -283,15 +284,6 @@ class EnedisByPDL:
 
     def _compute_stats(self) -> dict[str, Any]:
         """Compute the statistics of every collected mode."""
-        # Imported here: pandas is optional and only needed for the stats.
-        try:
-            from .analytics import EnedisAnalytics
-        except ImportError as error:
-            raise ImportError(
-                "EnedisByPDL.stats needs pandas: "
-                'pip install "myelectricaldatapy[analytics]"'
-            ) from error
-
         stats: dict[str, Any] = {}
         for mode, params in self._params.items():
             data = params.get("data", [])

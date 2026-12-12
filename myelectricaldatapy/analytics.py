@@ -1,11 +1,26 @@
-"""Class for analytics."""
+"""Energy analytics: off-peak split, Tempo colours, prices and running sums.
 
-from datetime import UTC, datetime as dt, timedelta, tzinfo as _tzinfo
+Pure Python (no pandas). The output keeps the shape of the former pandas
+implementation, one dict per row (``DataFrame.to_dict(orient="records")``):
+
+* ``date`` is a timezone-aware :class:`datetime` (local timezone);
+* a missing number is ``float("nan")``, like a pandas ``NaN``;
+* columns are added in the same order (``notes``, ``tempo``, ``price``,
+  ``subscription``, ``sum_price``, ``sum_value``) and every row carries all
+  of them;
+* sums per hour/day are correctly rounded (``math.fsum``), running sums a
+  plain sequential addition like pandas' ``cumsum``. pandas' own hourly sums
+  depend on its version and on NumPy's SIMD code, so a result may differ
+  from it in the last bit (~1e-16 relative), never more.
+"""
+
+from calendar import monthrange
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime as dt, time, timedelta, tzinfo as _tzinfo
 import logging
+import math
 import re
 from typing import Any
-
-import pandas as pd
 
 from .const import ATTR_OFFPEAK, ATTR_STANDARD, TEMPO_DAYS
 from .exceptions import AnalyticsError, EnedisException
@@ -13,6 +28,64 @@ from .types import TempoLabels
 from .tz import get_local_timezone
 
 logger = logging.getLogger(__name__)
+
+NAN = float("nan")
+
+type Row = dict[str, Any]
+
+
+def _is_missing(value: Any) -> bool:
+    """``None`` or ``NaN``: what pandas counts as a missing value."""
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _to_numeric(values: list[Any]) -> list[int] | list[float]:
+    """Parse values like ``pandas.to_numeric``: ints unless one is a float."""
+    parsed: list[int | float] = []
+    for value in values:
+        if isinstance(value, bool):
+            parsed.append(int(value))
+        elif isinstance(value, int | float):
+            parsed.append(value)
+        elif value is None:
+            parsed.append(NAN)
+        else:
+            text = str(value)
+            try:
+                parsed.append(int(text))
+            except ValueError:
+                parsed.append(float(text))
+    if any(isinstance(value, float) for value in parsed):
+        return [float(value) for value in parsed]
+    return [int(value) for value in parsed]
+
+
+def _float_sum(values: Iterable[float]) -> float:
+    """Correctly rounded sum of floats, ``NaN`` skipped like pandas."""
+    return math.fsum(value for value in values if not math.isnan(value))
+
+
+def _cumsum(values: list[Any]) -> list[Any]:
+    """Running sum like pandas' ``cumsum``: missing values count 0, stay ``NaN``."""
+    result: list[Any] = []
+    total: Any = 0
+    for value in values:
+        if _is_missing(value):
+            result.append(NAN)
+            continue
+        total = total + value
+        result.append(total)
+    return result
+
+
+def _parse_time(value: str) -> time:
+    """``HH:MM:SS`` (or ``HH:MM``) off-peak bound."""
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return dt.strptime(value, fmt).time()
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid off-peak bound {value!r}, expected HH:MM:SS")
 
 
 class EnedisAnalytics:
@@ -24,7 +97,7 @@ class EnedisAnalytics:
         timezone: _tzinfo | None = None,
         shift_to_interval_start: bool = True,
     ) -> None:
-        """Initialize Dataframe.
+        """Initialize the rows.
 
         shift_to_interval_start: move load curve timestamps from the END of
             their interval (raw Enedis) to its START. Pass False for data from
@@ -37,11 +110,38 @@ class EnedisAnalytics:
         try:
             if isinstance(data, list) and shift_to_interval_start:
                 data = self._shift_timestamps_to_interval_start(data)
-            self.df = pd.DataFrame(data)
+            self._rows, self._columns = self._load(data)
         except Exception as error:  # normalized below
             raise AnalyticsError(
-                f"Could not build a dataframe from the provided data: {error}"
+                f"Could not read the provided data: {error}"
             ) from error
+
+    @staticmethod
+    def _load(data: Any) -> tuple[list[Row], list[str]]:
+        """Return the rows and their columns (keys in order of appearance).
+
+        A key missing from some rows is ``NaN`` there, and integers of such a
+        column become floats, as in a pandas DataFrame built from the list.
+        """
+        if data is None:
+            return [], []
+        if not isinstance(data, list):
+            raise TypeError(f"expected a list of readings, got {type(data).__name__}")
+        columns: list[str] = []
+        for item in data:
+            if not isinstance(item, Mapping):
+                raise TypeError(f"expected a mapping per reading, got {item!r}")
+            columns.extend(key for key in item if key not in columns)
+        rows: list[Row] = [dict(item) for item in data]
+        for column in columns:
+            if all(column in row for row in rows):
+                continue
+            for row in rows:
+                value = row.get(column, NAN)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    value = float(value)
+                row[column] = value
+        return rows, columns
 
     def get_data_analytics(
         self,
@@ -54,12 +154,11 @@ class EnedisAnalytics:
         cum_price: dict[str, Any] | None = None,
         prices: dict[str, Any] | None = None,
         tempo: dict[str, TempoLabels] | None = None,
-    ) -> Any:
-        """Convert data to analyze.
+    ) -> list[Row]:
+        """Return the analysed rows.
 
-        Any failure while crunching the dataframe is re-raised as
-        :class:`AnalyticsError` so callers only have to catch
-        :class:`EnedisException`.
+        Any failure while computing is re-raised as :class:`AnalyticsError`
+        so callers only have to catch :class:`EnedisException`.
         """
         try:
             return self._get_data_analytics(
@@ -91,127 +190,234 @@ class EnedisAnalytics:
         cum_price: dict[str, Any] | None = None,
         prices: dict[str, Any] | None = None,
         tempo: dict[str, TempoLabels] | None = None,
-    ) -> Any:
-        """Convert data to analyze."""
-
+    ) -> list[Row]:
+        """Compute the rows (see :meth:`get_data_analytics`)."""
         cum_value = cum_value or {}
         cum_price = cum_price or {}
+        # Work on copies: an instance can be analysed several times.
+        rows = [dict(row) for row in self._rows]
+        columns = list(self._columns)
+        if not rows:
+            return []
 
-        step_hour = self._prepare_dataframe(start_date)
-        if self.df.empty:
-            return self.df.to_dict(orient="records")
+        rows, step_hour = self._prepare_rows(rows, columns, start_date)
+        if not rows:
+            return []
 
-        self._apply_value_conversion(convertKwh, step_hour)
+        weights = self._apply_value_conversion(rows, columns, convertKwh, step_hour)
 
         if intervals:
-            self._get_data_interval(intervals)
+            self._set_offpeak(rows, intervals)
 
         if groupby:
-            self._groupby_period(step_hour)
+            rows, columns = self._groupby_period(rows, step_hour)
 
         # Length of each row in hours, to prorate the monthly subscription.
+        period_hours: list[float | int]
         if not step_hour:
-            period_hours: Any = 24
+            period_hours = [24] * len(rows)
         elif groupby:
-            period_hours = 1
+            period_hours = [1] * len(rows)
         else:
-            period_hours = self.df["interval_length"]
+            period_hours = weights
 
         if tempo:
-            self._set_tempo_days(tempo)
+            self._set_tempo_days(rows, columns, tempo)
 
-        notes = list(self.df.notes.drop_duplicates())
-        self._apply_pricing(prices, tempo, summary, cum_price, notes, period_hours)
-
-        if summary:
-            self._apply_value_summary(cum_value, notes)
-
-        return self.df.to_dict(orient="records")
-
-    def _prepare_dataframe(self, start_date: dt | None) -> bool:
-        """Normalize dates, localize timezone, filter and mark rows.
-
-        Timestamps are already shifted from interval-END to interval-START
-        by :meth:`_shift_timestamps_to_interval_start` at construction time,
-        so no further per-row adjustment is needed here.
-
-        Returns whether the dataset is stepped (has an interval_length column).
-        """
-        step_hour = False
-
-        if self.df.empty:
-            return step_hour
-
-        # Convert str to datetime
-        try:
-            self.df["date"] = pd.to_datetime(
-                self.df["date"], format="%Y-%m-%d %H:%M:%S"
-            )
-        except ValueError:
-            self.df["date"] = pd.to_datetime(self.df["date"], format="%Y-%m-%d")
-
-        # On the DST fall-back day the same local hour appears twice: the first
-        # occurrence is still summer time (DST), the repeated one is winter time.
-        is_dst = (self.df.groupby("date").cumcount() == 0).to_numpy()
-        self.df["date"] = self.df["date"].dt.tz_localize(
-            self.local_timezone, ambiguous=is_dst, nonexistent="shift_forward"
+        notes = list(dict.fromkeys(row["notes"] for row in rows))
+        self._apply_pricing(
+            rows, columns, prices, tempo, summary, cum_price, notes, period_hours
         )
 
-        if "interval_length" in self.df:
-            step_hour = True
+        if summary:
+            self._apply_value_summary(rows, columns, cum_value, notes)
+
+        return [{column: row.get(column, NAN) for column in columns} for row in rows]
+
+    # ------------------------------------------------------------------ #
+    # Dates
+    # ------------------------------------------------------------------ #
+    def _localize(self, naive: dt, is_dst: bool) -> dt:
+        """Attach the local timezone like ``tz_localize``.
+
+        ``is_dst`` picks the summer-time pass of an ambiguous (fall-back)
+        time; a nonexistent (spring-forward) time is shifted forward to the
+        end of the gap (``nonexistent="shift_forward"``).
+        """
+        tz = self.local_timezone
+        aware = naive.replace(tzinfo=tz, fold=0 if is_dst else 1)
+        if aware.astimezone(UTC).astimezone(tz).replace(tzinfo=None) == naive:
+            return aware
+        # In the gap: the offset changes between these two UTC instants.
+        before = naive.replace(tzinfo=tz, fold=0).utcoffset()
+        after = naive.replace(tzinfo=tz, fold=1).utcoffset()
+        assert before is not None and after is not None
+        low = (naive - max(before, after)).replace(tzinfo=UTC)
+        high = (naive - min(before, after)).replace(tzinfo=UTC)
+        target = high.astimezone(tz).utcoffset()
+        while high - low > timedelta(seconds=1):
+            middle = low + (high - low) / 2
+            if middle.astimezone(tz).utcoffset() == target:
+                high = middle
+            else:
+                low = middle
+        return high.replace(microsecond=0).astimezone(tz)
+
+    def _parse_dates(self, values: list[Any]) -> list[dt]:
+        """Parse dates, all with the same format (with time, else date only)."""
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return [
+                    value if isinstance(value, dt) else dt.strptime(value, fmt)
+                    for value in values
+                ]
+            except (TypeError, ValueError):
+                continue
+        raise ValueError(f"Unexpected date format in {values[:3]}")
+
+    def _prepare_rows(
+        self, rows: list[Row], columns: list[str], start_date: dt | None
+    ) -> tuple[list[Row], bool]:
+        """Localize dates, filter on ``start_date`` and mark every row standard.
+
+        Returns the rows and whether the data is stepped (has an
+        ``interval_length`` column).
+        """
+        # On the DST fall-back day the same local hour appears twice: the first
+        # occurrence is still summer time (DST), the repeated one is winter time.
+        seen: set[dt] = set()
+        for row, date in zip(
+            rows, self._parse_dates([r["date"] for r in rows]), strict=True
+        ):
+            if date.tzinfo is not None:
+                row["date"] = date.astimezone(self.local_timezone)
+                continue
+            row["date"] = self._localize(date, date not in seen)
+            seen.add(date)
+
+        step_hour = "interval_length" in columns
 
         if start_date:
-            dt_start_date = pd.to_datetime(start_date, format="%Y-%m-%d %H:%M:%S")
-            if dt_start_date.tzinfo is None:
-                dt_start_date = dt_start_date.tz_localize(self.local_timezone)
             # start_date is inclusive, like the API range it was requested
             # with: a daily reading is dated at 00:00 of its own day and a
             # detail reading at the start of its interval, so the reading
             # sitting exactly on start_date is the first one asked for and
             # must be kept.
-            self.df = self.df[(self.df["date"] >= dt_start_date)]
+            if isinstance(start_date, str):
+                start_date = dt.fromisoformat(start_date)
+            if start_date.tzinfo is None:
+                start_date = self._localize(start_date, True)
+            # Compare instants: same-zone datetimes compare their wall clock
+            # and would mix up the two passes of the DST fall-back hour.
+            threshold = start_date.timestamp()
+            rows = [row for row in rows if row["date"].timestamp() >= threshold]
 
-        self.df.index = self.df["date"]
+        if "notes" not in columns:
+            columns.append("notes")
+        for row in rows:
+            row["notes"] = ATTR_STANDARD
+        return rows, step_hour
 
-        # Add mark
-        self.df["notes"] = ATTR_STANDARD
+    # ------------------------------------------------------------------ #
+    # Values
+    # ------------------------------------------------------------------ #
+    def _apply_value_conversion(
+        self, rows: list[Row], columns: list[str], convertKwh: bool, step_hour: bool
+    ) -> list[float | int]:
+        """Weight values by interval length and optionally convert Wh to kWh.
 
-        return step_hour
-
-    def _apply_value_conversion(self, convertKwh: bool, step_hour: bool) -> None:
-        """Weight values by interval length and optionally convert Wh to kWh."""
-        self.df["interval_length"] = (
-            self.df["interval_length"].transform(self._weighted_interval)
-            if step_hour
-            else 1
-        )
-
-        if convertKwh:
-            self.df["value"] = (
-                pd.to_numeric(self.df["value"]) / 1000 * self.df["interval_length"]
-            )
+        Returns the weight (interval length in hours) of each row.
+        """
+        weights: list[float | int]
+        if step_hour:
+            weights = [self._weighted_interval(row["interval_length"]) for row in rows]
+            if any(isinstance(weight, float) for weight in weights):
+                weights = [float(weight) for weight in weights]
         else:
-            self.df["value"] = (
-                pd.to_numeric(self.df["value"]) * self.df["interval_length"]
-            )
+            weights = [1] * len(rows)
+        if "interval_length" not in columns:
+            columns.append("interval_length")
 
-    def _groupby_period(self, step_hour: bool) -> None:
-        """Aggregate values by note and period (hour or day)."""
-        freq = "h" if step_hour else "D"
-        self.df = (
-            self.df.groupby(["notes", pd.Grouper(key="date", freq=freq)])["value"]
-            .sum()
-            .reset_index()
-        )
+        values = _to_numeric([row["value"] for row in rows])
+        for row, value, weight in zip(rows, values, weights, strict=True):
+            row["interval_length"] = weight
+            row["value"] = value / 1000 * weight if convertKwh else value * weight
+        return weights
 
+    def _groupby_period(
+        self, rows: list[Row], step_hour: bool
+    ) -> tuple[list[Row], list[str]]:
+        """Aggregate values by note and period (hour or local day)."""
+        tz = self.local_timezone
+        # Keyed on the UTC instant: same-zone datetimes compare their wall
+        # clock, which would merge the two passes of the DST fall-back hour.
+        groups: dict[tuple[str, dt], tuple[dt, list[Any]]] = {}
+        for row in rows:
+            date: dt = row["date"]
+            if step_hour:
+                period = (
+                    date.astimezone(UTC)
+                    .replace(minute=0, second=0, microsecond=0)
+                    .astimezone(tz)
+                )
+            else:
+                period = self._localize(dt.combine(date.date(), time()), True)
+            key = (row["notes"], period.astimezone(UTC))
+            groups.setdefault(key, (period, []))[1].append(row["value"])
+
+        grouped: list[Row] = []
+        for (note, _), (period, values) in sorted(
+            groups.items(), key=lambda item: item[0]
+        ):
+            if any(isinstance(value, float) for value in values):
+                total: float | int = _float_sum(float(value) for value in values)
+            else:
+                total = sum(values)
+            grouped.append({"notes": note, "date": period, "value": total})
+        return grouped, ["notes", "date", "value"]
+
+    # ------------------------------------------------------------------ #
+    # Off-peak, Tempo, prices and sums
+    # ------------------------------------------------------------------ #
+    def _set_offpeak(self, rows: list[Row], intervals: list[tuple[str, str]]) -> None:
+        """Mark the rows starting in an off-peak interval.
+
+        ``date`` holds the START of each reading's interval (see
+        _shift_timestamps_to_interval_start), so bounds are start-inclusive /
+        end-exclusive: a reading starting at ``end`` already belongs to the
+        next (non-offpeak) slot. Ranges may span midnight (22:00 -> 06:00).
+        """
+        for interval in intervals:
+            start, end = _parse_time(interval[0]), _parse_time(interval[1])
+            for row in rows:
+                wall = row["date"].time()
+                if (
+                    (start <= wall < end)
+                    if start <= end
+                    else (wall >= start or wall < end)
+                ):
+                    row["notes"] = ATTR_OFFPEAK
+
+    @staticmethod
+    def _set_tempo_days(
+        rows: list[Row], columns: list[str], tempo: dict[str, TempoLabels]
+    ) -> None:
+        """Add the Tempo colour of each row's local day (``NaN`` when unknown)."""
+        if "tempo" not in columns:
+            columns.append("tempo")
+        for row in rows:
+            row["tempo"] = tempo.get(row["date"].date().isoformat(), NAN)
+
+    @staticmethod
     def _apply_pricing(
-        self,
+        rows: list[Row],
+        columns: list[str],
         prices: dict[str, Any] | None,
         tempo: dict[str, TempoLabels] | None,
         summary: bool,
         cum_price: dict[str, Any],
         notes: list[str],
-        period_hours: Any = 24,
+        period_hours: list[float | int],
     ) -> None:
         """Compute a price per row and, if requested, a cumulative price per note.
 
@@ -222,70 +428,80 @@ class EnedisAnalytics:
         if not prices:
             return
 
+        # pandas sets the column type when the column is created, even if no
+        # row matches: None makes an object column (None kept, NaN elsewhere),
+        # a number a float column where a later None becomes NaN.
+        object_column = False
+
+        def set_price(
+            mode: str, unit_price: float | None, colour: str | None = None
+        ) -> None:
+            nonlocal object_column
+            if "price" not in columns:
+                columns.append("price")
+                object_column = unit_price is None
+                for row in rows:
+                    row["price"] = NAN
+            for row in rows:
+                if row["notes"] != mode or (
+                    colour is not None and row.get("tempo") != colour
+                ):
+                    continue
+                if unit_price is not None:
+                    price = row["value"] * unit_price
+                    row["price"] = price if object_column else float(price)
+                else:
+                    row["price"] = None if object_column else NAN
+
         for mode, values in prices.items():
-            if isinstance(values, dict):
-                for offset, price in values.items():
-                    if tempo and offset in TEMPO_DAYS:
-                        self.df.loc[
-                            (self.df.notes == mode) & (self.df.tempo == offset),
-                            "price",
-                        ] = self.df.value * price
-                    elif offset == "price":
-                        self.df.loc[(self.df.notes == mode), "price"] = (
-                            self.df.value * price
-                        )
-                    else:
-                        self.df.loc[(self.df.notes == mode), "price"] = None
+            if not isinstance(values, dict):
+                continue
+            for offset, price in values.items():
+                if tempo and offset in TEMPO_DAYS:
+                    set_price(mode, price, offset)
+                elif offset == "price":
+                    set_price(mode, price)
+                else:
+                    set_price(mode, None)
 
         if subscription := prices.get("subscription"):
-            month_hours = self.df["date"].dt.days_in_month * 24
-            self.df["subscription"] = subscription * period_hours / month_hours
-            self.df["price"] = self.df["price"] + self.df["subscription"]
+            columns.append("subscription")
+            for row, hours in zip(rows, period_hours, strict=True):
+                date: dt = row["date"]
+                month_hours = monthrange(date.year, date.month)[1] * 24
+                row["subscription"] = subscription * hours / month_hours
+                # None (no price) counts as NaN, as in pandas.
+                price = NAN if row["price"] is None else row["price"]
+                row["price"] = price + row["subscription"]
 
         if summary:
+            columns.append("sum_price")
             for note in notes:
-                self.df.loc[(self.df.notes == note), "sum_price"] = self.df[
-                    (self.df.notes == note)
-                ].price.cumsum() + cum_price.get(note, 0)
+                selected = [row for row in rows if row["notes"] == note]
+                sums = _cumsum([row.get("price", NAN) for row in selected])
+                offset_price = cum_price.get(note, 0)
+                for row, total in zip(selected, sums, strict=True):
+                    # A new pandas column filled with NaN first: always floats.
+                    row["sum_price"] = float(total + offset_price)
 
-    def _apply_value_summary(self, cum_value: dict[str, Any], notes: list[str]) -> None:
+    @staticmethod
+    def _apply_value_summary(
+        rows: list[Row], columns: list[str], cum_value: dict[str, Any], notes: list[str]
+    ) -> None:
         """Add a cumulative value sum per note."""
+        columns.append("sum_value")
         for note in notes:
-            self.df.loc[(self.df.notes == note), "sum_value"] = self.df[
-                (self.df.notes == note)
-            ].value.cumsum() + cum_value.get(note, 0)
+            selected = [row for row in rows if row["notes"] == note]
+            sums = _cumsum([row["value"] for row in selected])
+            offset_value = cum_value.get(note, 0)
+            for row, total in zip(selected, sums, strict=True):
+                row["sum_value"] = float(total + offset_value)
 
     def _weighted_interval(self, interval: str) -> float | int:
-        """Compute weighted."""
+        """Interval length in hours (``PT30M`` -> 0.5), 1 when unknown."""
         if interval and len(rslt := re.findall("PT([0-9]{1,2})M", interval)) == 1:
             return int(rslt[0]) / 60
         return 1
-
-    def _get_data_interval(self, intervals: list[tuple[str, str]]) -> pd.DataFrame:
-        """Group date from range time."""
-        for interval in intervals:
-            # Convert str to datetime
-            start = pd.to_datetime(interval[0], format="%H:%M:%S").time()
-            end = pd.to_datetime(interval[1], format="%H:%M:%S").time()
-            # Mark (handle ranges spanning midnight, e.g. 22:00:00 -> 06:00:00).
-            # `date` holds the START of each reading's interval (see
-            # _shift_timestamps_to_interval_start), so bounds are
-            # start-inclusive / end-exclusive: a reading starting at
-            # `end` already belongs to the next (non-offpeak) slot.
-            date_time = self.df["date"].dt.time
-            if start <= end:
-                mask = (date_time >= start) & (date_time < end)
-            else:
-                mask = (date_time >= start) | (date_time < end)
-            self.df.loc[mask, "notes"] = ATTR_OFFPEAK
-
-        return self.df
-
-    def _set_tempo_days(self, tempo: dict[str, TempoLabels]) -> None:
-        """Add columns with tempo day."""
-        for str_date, value in tempo.items():
-            dt_date = pd.to_datetime(str_date, format="%Y-%m-%d")
-            self.df.loc[(self.df["date"].dt.date == dt_date.date()), "tempo"] = value
 
     def _parse_iso8601_duration_to_minutes(self, duration: str) -> int:
         """Parse ISO 8601 duration format to minutes."""

@@ -9,10 +9,13 @@ payloads coming from the API::
     from myelectricaldatapy import Prices, DataCollect
 """
 
+import csv
 from datetime import date
 from enum import IntFlag, StrEnum
+import io
+from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -26,9 +29,6 @@ from pydantic import (
 )
 
 from .formats import measure_from_2026
-
-if TYPE_CHECKING:
-    import pandas as pd
 
 # Off-peak ranges of a contract (``"HC (22H00-06H00;12H30-14H00)"``).
 _OFFPEAK_RANGE = re.compile(r"(?:(\w+)-(\w+))+")
@@ -292,38 +292,54 @@ class DataCollect(_ApiModel):
     def _from_2026(cls, data: Any) -> Any:
         return measure_from_2026(data)
 
-    def to_dataframe(self) -> "pd.DataFrame":
-        """Return the readings as a pandas DataFrame indexed by date.
+    def to_csv(self, path_or_buffer: Any = None) -> str | None:
+        """Export the readings as CSV.
 
-        ``date`` is parsed to datetimes and ``value`` to numbers; the other
-        reading fields are kept as columns. Requires pandas
-        (``pip install myelectricaldatapy[analytics]``).
+        Columns: ``date`` then the other reading fields, in order of
+        appearance; ``value`` is written as a number.
+        Returns the CSV text when ``path_or_buffer`` is ``None``, else writes
+        to it (a path or a text buffer) and returns ``None``.
         """
-        try:
-            import pandas as pd
-        except ImportError as error:  # pragma: no cover - depends on the env
-            raise ImportError(
-                "pandas is required to export the readings: "
-                "pip install myelectricaldatapy[analytics]"
-            ) from error
-
         rows = [
             reading.model_dump(exclude_none=True)
             for reading in self.meter_reading.interval_reading
         ]
-        frame = pd.DataFrame(rows, columns=None if rows else ["date", "value"])
-        frame["date"] = pd.to_datetime(frame["date"])
-        frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
-        return frame.set_index("date")
+        columns = ["date"]
+        for row in rows:
+            columns.extend(key for key in row if key not in columns)
+        if len(columns) == 1:
+            columns.append("value")
+        numbers: list[float | int | str] = []
+        for row in rows:
+            try:
+                numbers.append(int(row["value"]))
+            except (KeyError, TypeError, ValueError):
+                try:
+                    numbers.append(float(row["value"]))
+                except (KeyError, TypeError, ValueError):
+                    numbers.append("")
+        if any(isinstance(number, float) for number in numbers):
+            numbers = [
+                float(number) if isinstance(number, int) else number
+                for number in numbers
+            ]
 
-    def to_csv(self, path_or_buffer: Any = None) -> str | None:
-        """Export the readings as CSV (see :meth:`to_dataframe`).
-
-        Returns the CSV text when ``path_or_buffer`` is ``None``, else writes
-        to it and returns ``None``.
-        """
-        result: str | None = self.to_dataframe().to_csv(path_or_buffer)
-        return result
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(columns)
+        for row, number in zip(rows, numbers, strict=True):
+            writer.writerow(
+                number if column == "value" else row.get(column, "")
+                for column in columns
+            )
+        text = buffer.getvalue()
+        if path_or_buffer is None:
+            return text
+        if hasattr(path_or_buffer, "write"):
+            path_or_buffer.write(text)
+        else:
+            Path(path_or_buffer).write_text(text, encoding="utf-8")
+        return None
 
 
 class EcowattDay(_ApiModel):

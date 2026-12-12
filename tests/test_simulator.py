@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime as dt, timedelta
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from myelectricaldatapy import simulator
 from myelectricaldatapy.exceptions import AnalyticsError
 from myelectricaldatapy.simulator import (
     OfferCost,
@@ -298,9 +296,3 @@ def test_self_consumption_rejects_daily_data() -> None:
         self_consumption(daily({"2024-06-01": 1000}), curve)
     with pytest.raises(AnalyticsError):
         self_consumption(curve, daily({"2024-06-01": 1000}))
-
-
-def test_simulator_does_not_import_pandas() -> None:
-    source = Path(simulator.__file__).read_text(encoding="utf-8")
-    assert "import pandas" not in source
-    assert "from pandas" not in source
