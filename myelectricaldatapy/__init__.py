@@ -40,6 +40,7 @@ from .types import (
     UsagePoint,
     UsagePointAddress,
     UsagePointWrapper,
+    UsageStats,
 )
 from .tz import get_local_timezone, set_local_timezone
 
@@ -80,6 +81,7 @@ __all__ = [
     "UsagePoint",
     "UsagePointAddress",
     "UsagePointWrapper",
+    "UsageStats",
     "get_local_timezone",
     "set_local_timezone",
 ]

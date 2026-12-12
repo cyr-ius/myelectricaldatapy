@@ -272,6 +272,30 @@ class TempoDays(_ApiModel):
     red: int = 0
 
 
+class UsageStats(_ApiModel):
+    """Daily API quotas of the MyElectricalData account (reset at 00:00 UTC).
+
+    Requests served from the gateway cache and those bypassing it
+    (``use_cache=False``) are counted against two separate quotas.
+    """
+
+    cached_requests: int = 0
+    no_cache_requests: int = 0
+    cached_limit: int
+    no_cache_limit: int
+    date: date
+
+    @property
+    def cached_remaining(self) -> int:
+        """Requests left today in the cached quota."""
+        return max(self.cached_limit - self.cached_requests, 0)
+
+    @property
+    def no_cache_remaining(self) -> int:
+        """Requests left today in the no-cache quota."""
+        return max(self.no_cache_limit - self.no_cache_requests, 0)
+
+
 class EnergyProvider(_ApiModel):
     """Energy provider of the MyElectricalData offers catalogue."""
 

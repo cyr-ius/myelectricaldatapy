@@ -152,6 +152,31 @@ OFFERS = [
 ]
 
 
+async def test_usage_stats(api: Enedis) -> None:
+    api.async_request = _routes(
+        **{
+            "/accounts/usage-stats": {
+                "cached_requests": 12,
+                "no_cache_requests": 60,
+                "cached_limit": 500,
+                "no_cache_limit": 50,
+                "date": "2026-12-12",
+            }
+        }
+    )
+    stats = await api.async_get_usage_stats()
+    assert (stats.cached_requests, stats.cached_limit) == (12, 500)
+    assert stats.date.isoformat() == "2026-12-12"
+    assert stats.cached_remaining == 488
+    assert stats.no_cache_remaining == 0
+
+
+async def test_usage_stats_unexpected_payload(api: Enedis) -> None:
+    api.async_request = _routes(**{"/accounts/usage-stats": {"date": "x"}})
+    with pytest.raises(EnedisException):
+        await api.async_get_usage_stats()
+
+
 async def test_providers(api: Enedis) -> None:
     api.async_request = _routes(**{"/energy/providers": PROVIDERS})
     providers = await api.async_get_providers()

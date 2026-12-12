@@ -75,6 +75,7 @@ Enedis(
 | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `async_fetch_datas(service, pdl, start=None, end=None)`                                              | Raw call to any Enedis service                 |
 | `async_get_pdls()`                                                                                   | PDL registered on the account                  |
+| `async_get_usage_stats()`                                                                            | Daily API quotas and their usage               |
 | `async_valid_access(pdl)` / `async_has_access(pdl)`                                                  | PDL registered and active                      |
 | `async_get_contract(pdl)` / `async_get_contracts(pdl)`                                               | Contract(s)                                    |
 | `async_get_address(pdl)` / `async_get_addresses(pdl)`                                                | Address(es)                                    |

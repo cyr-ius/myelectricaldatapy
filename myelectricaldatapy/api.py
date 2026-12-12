@@ -35,6 +35,7 @@ from .types import (
     TempoMapping,
     TempoResponse,
     UsagePoint,
+    UsageStats,
 )
 from .tz import as_local, get_local_timezone, local_now
 
@@ -154,6 +155,12 @@ class Enedis:
             raise PayloadError(f"Unexpected PDL list from MyElectricalData: {data}")
         self._pdls = [pdl for pdl in data if isinstance(pdl, dict)]
         return self._pdls
+
+    async def async_get_usage_stats(self) -> UsageStats:
+        """Return the daily API quotas of the account and their current usage."""
+        return _validate(
+            UsageStats, await self.async_request(path="/accounts/usage-stats")
+        )
 
     async def async_valid_access(self, pdl: str) -> AccessResponse:
         """Return valid access.
