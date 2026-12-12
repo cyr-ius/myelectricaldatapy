@@ -153,9 +153,20 @@ async def test_prices_from_selected_offer(mock_enedis: Mock, session) -> None:
         resultat[0]["value"] * 0.2142 + 19.88 / days
     )
 
-    # Prices given to set_data_fetch take precedence over the offer.
+    # Prices given to set_data_fetch take precedence over the offer, which
+    # still gives the missing subscription.
     api.set_data_fetch(DAILY_CONSUM, prices=STANDARD_PRICE)
     assert api.consum_prices.standard.price == 0.17
+    assert api.consum_prices.subscription == 19.88
+    assert api.stats["consumption"][0]["subscription"] == pytest.approx(19.88 / days)
+
+    # An explicit subscription wins, 0 counts none.
+    api.set_data_fetch(DAILY_CONSUM, prices={**STANDARD_PRICE, "subscription": 0})
+    assert api.consum_prices.subscription == 0
+    assert "subscription" not in api.stats["consumption"][0]
+
+    # The stored prices are not modified.
+    assert api._params["consumption"]["prices"].subscription == 0
 
 
 @freeze_time("2023-03-01")
