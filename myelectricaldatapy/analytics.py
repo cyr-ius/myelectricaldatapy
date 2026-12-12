@@ -109,11 +109,19 @@ class EnedisAnalytics:
         if groupby:
             self._groupby_period(step_hour)
 
+        # Length of each row in hours, to prorate the monthly subscription.
+        if not step_hour:
+            period_hours: Any = 24
+        elif groupby:
+            period_hours = 1
+        else:
+            period_hours = self.df["interval_length"]
+
         if tempo:
             self._set_tempo_days(tempo)
 
         notes = list(self.df.notes.drop_duplicates())
-        self._apply_pricing(prices, tempo, summary, cum_price, notes)
+        self._apply_pricing(prices, tempo, summary, cum_price, notes, period_hours)
 
         if summary:
             self._apply_value_summary(cum_value, notes)
@@ -203,8 +211,14 @@ class EnedisAnalytics:
         summary: bool,
         cum_price: dict[str, Any],
         notes: list[str],
+        period_hours: Any = 24,
     ) -> None:
-        """Compute a price per row and, if requested, a cumulative price per note."""
+        """Compute a price per row and, if requested, a cumulative price per note.
+
+        ``prices["subscription"]`` (monthly fee) is prorated to each row by its
+        length (``period_hours``) over the days of the row's month, then added
+        to the row price and reported in the ``subscription`` column.
+        """
         if not prices:
             return
 
@@ -222,6 +236,11 @@ class EnedisAnalytics:
                         )
                     else:
                         self.df.loc[(self.df.notes == mode), "price"] = None
+
+        if subscription := prices.get("subscription"):
+            month_hours = self.df["date"].dt.days_in_month * 24
+            self.df["subscription"] = subscription * period_hours / month_hours
+            self.df["price"] = self.df["price"] + self.df["subscription"]
 
         if summary:
             for note in notes:

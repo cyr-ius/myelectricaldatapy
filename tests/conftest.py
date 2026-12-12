@@ -105,6 +105,10 @@ def mock_enedis(mock_access, mock_ecowatt) -> Generator[AsyncMock, None, None]:
             return_value=TempoDays(blue=0, white=10, red=5),
         ),
         patch(
+            "myelectricaldatapy.Enedis.async_get_selected_offer",
+            return_value=None,
+        ),
+        patch(
             "myelectricaldatapy.Enedis.async_get_tempo_prices",
             return_value=Prices(
                 standard=TempoPrice(blue=0.1654, white=0.1921, red=0.7295),
