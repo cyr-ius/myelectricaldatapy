@@ -1,4 +1,5 @@
 """Test constants."""
 
 PDL = "01234567890"
-TOKEN = "xxxxxxxxxxxxx"
+CLIENT_ID = "cli_test"
+CLIENT_SECRET = "xxxxxxxxxxxxx"

@@ -1,7 +1,9 @@
-"""Class for Enedis Authentication (http://www.myelectricaldata.fr)."""
+"""Class for MyElectricalData authentication (https://www.v2.myelectricaldata.fr)."""
 
 import asyncio
+import base64
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import socket
@@ -10,6 +12,7 @@ from typing import Any
 from aiohttp import ClientError, ClientResponseError, ClientSession
 
 from .exceptions import (
+    AuthenticationError,
     EnedisException,
     HttpRequestError,
     LimitReached,
@@ -17,49 +20,180 @@ from .exceptions import (
     ThrottlingError,
     TimeoutExceededError,
 )
+from .formats import FORMAT_2026, FORMAT_HEADER
 
 logger = logging.getLogger(__name__)
-URL = "https://myelectricaldata.fr"
+
+URL = "https://www.v2.myelectricaldata.fr/api"
+TOKEN_PATH = "/accounts/token"
+
+# Renew the access token this long before it actually expires, so a request
+# never leaves with a token that expires while in flight.
+TOKEN_EXPIRY_MARGIN = timedelta(minutes=5)
+
+# Quota refusals the gateway reports in a 200 ``{"success": false}`` body
+# instead of an HTTP 429: the per-account daily quota and the Enedis hourly
+# quota shared by the gateway (the latter carries ``retry_at``).
+QUOTA_CODES = ("RATE_LIMIT_EXCEEDED", "ENEDIS_RATE_LIMITED")
 
 
-def _throttling_error(msg: Any) -> ThrottlingError | None:
-    """Return a ``ThrottlingError`` if ``msg`` carries the APIM throttle signature.
+def _jwt_expiry(token: str) -> datetime | None:
+    """Return the ``exp`` claim of a JWT, without verifying its signature.
 
-    The gateway most commonly signals throttling with an HTTP 200 status and
-    this body (see below), but has also been observed returning the very
-    same body under a non-200 status. Both must be recognized the same way,
-    so this check is shared by both response branches instead of living only
-    in the success path.
+    The token endpoint does not always return ``expires_in``; the token itself
+    carries its expiry.
     """
-    if isinstance(msg, Mapping) and (
-        msg.get("code") == "900804" or msg.get("message") == "Message throttled out"
-    ):
-        detail = msg.get("description") or msg.get("message") or msg
-        return ThrottlingError(detail, next_access_time=msg.get("nextAccessTime"))
-    return None
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+        return datetime.fromtimestamp(int(claims["exp"]), UTC)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _error_detail(body: Any) -> Any:
+    """Return the most useful error description carried by ``body``."""
+    if isinstance(body, Mapping):
+        if isinstance(error := body.get("error"), Mapping):
+            return error.get("message") or error.get("code") or error
+        if "detail" in body:
+            return body["detail"]
+    return body
+
+
+def _unwrap(body: Any) -> Any:
+    """Return the ``data`` of an ``APIResponse`` envelope, raising on failure.
+
+    Every v2 endpoint answers ``{"success": bool, "data": ..., "error": {...}}``.
+    A refused call may still come back with HTTP 200 and ``success: false``.
+    """
+    if not isinstance(body, Mapping) or "success" not in body:
+        return body
+
+    error = body.get("error")
+    if body["success"] is True:
+        if isinstance(error, Mapping) and error.get("code"):
+            # e.g. PARTIAL_DATA: the gateway hit a quota and served the cache.
+            logger.warning(
+                "Partial response from MyElectricalData: %s", _error_detail(body)
+            )
+        return body.get("data")
+
+    if isinstance(error, Mapping) and error.get("code") in QUOTA_CODES:
+        raise ThrottlingError(
+            _error_detail(body), next_access_time=error.get("retry_at")
+        )
+    raise EnedisException(_error_detail(body))
 
 
 class EnedisAuth:
-    """Class for Enedis Auth API."""
+    """MyElectricalData API client using the OAuth 2.0 client credentials flow."""
 
-    def __init__(self, session: ClientSession, token: str, timeout: int = 30) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        client_id: str,
+        client_secret: str,
+        timeout: int = 30,
+        base_url: str = URL,
+    ) -> None:
         """Init."""
-        self.token = token
-        self.timeout = timeout
         self.session = session
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.timeout = timeout
+        self.base_url = base_url.rstrip("/")
+        self.access_token: str | None = None
+        self.token_expires_at: datetime | None = None
+        self._token_lock = asyncio.Lock()
+
+    @property
+    def token_is_valid(self) -> bool:
+        """Return True if the cached access token can still be used."""
+        return (
+            self.access_token is not None
+            and self.token_expires_at is not None
+            and datetime.now(UTC) < self.token_expires_at - TOKEN_EXPIRY_MARGIN
+        )
+
+    async def async_get_token(self, force: bool = False) -> str:
+        """Return a valid access token, requesting a new one when needed."""
+        async with self._token_lock:
+            if not force and self.token_is_valid:
+                assert self.access_token is not None
+                return self.access_token
+
+            payload = await self._async_send(
+                TOKEN_PATH,
+                "post",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if not isinstance(payload, Mapping) or not payload.get("access_token"):
+                raise AuthenticationError(
+                    "MyElectricalData did not return an access token."
+                )
+
+            self.access_token = str(payload["access_token"])
+            try:
+                expires_in = int(payload.get("expires_in", 0))
+            except (TypeError, ValueError):
+                expires_in = 0
+            if expires_in > 0:
+                self.token_expires_at = datetime.now(UTC) + timedelta(
+                    seconds=expires_in
+                )
+            else:
+                self.token_expires_at = _jwt_expiry(self.access_token) or (
+                    datetime.now(UTC) + timedelta(hours=1)
+                )
+            return self.access_token
 
     async def async_request(self, path: str, method: str = "get", **kwargs: Any) -> Any:
-        """Request session."""
-        kwargs.setdefault("headers", {})
-        kwargs["headers"].update(
-            {"Content-Type": "application/json", "Authorization": self.token}
-        )
-        contents = b""
+        """Send an authenticated request and return the payload ``data``."""
+        for attempt in range(2):
+            token = await self.async_get_token(force=attempt > 0)
+            headers = dict(kwargs.get("headers") or {})
+            headers.update(
+                {
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    # Enedis Data Connect 2026 payloads; without this header the
+                    # gateway serves the deprecated v5 format.
+                    FORMAT_HEADER: FORMAT_2026,
+                }
+            )
+            try:
+                body = await self._async_send(
+                    path, method, **{**kwargs, "headers": headers}
+                )
+            except AuthenticationError:
+                # The token was revoked or the secret regenerated: get a new
+                # token once, then give up.
+                self.access_token = None
+                if attempt:
+                    raise
+                continue
+            return _unwrap(body)
+        raise AuthenticationError("Authentication failed.")  # pragma: no cover
 
+    async def _async_send(self, path: str, method: str, **kwargs: Any) -> Any:
+        """Send a request and decode the JSON answer, mapping errors."""
+        contents = b""
         try:
             async with asyncio.timeout(self.timeout):
-                logger.debug("Request: %s (%s) - %s", path, method, kwargs.get("json"))
-                response = await self.session.request(method, f"{URL}{path}", **kwargs)
+                logger.debug(
+                    "Request: %s (%s) - %s", path, method, kwargs.get("params")
+                )
+                response = await self.session.request(
+                    method, f"{self.base_url}{path}", **kwargs
+                )
                 contents = await response.read()
                 response.raise_for_status()
         except (TimeoutError, asyncio.CancelledError) as error:
@@ -68,19 +202,21 @@ class EnedisAuth:
             ) from error
         except ClientResponseError as error:
             message = contents.decode("utf8", errors="replace")
-            headers: Mapping[str, str] = error.headers or {}
-            if "application/json" in headers.get("Content-Type", ""):
-                try:
-                    msg = json.loads(message)
-                except json.JSONDecodeError:
-                    raise EnedisException({"message": message}) from error
-                if (throttled := _throttling_error(msg)) is not None:
-                    raise throttled from error
-                detail = msg.get("detail", msg) if isinstance(msg, Mapping) else msg
-                if error.status == 409:
-                    raise LimitReached(detail) from error
-                raise EnedisException(detail) from error
-            raise EnedisException({"message": message}) from error
+            try:
+                body: Any = json.loads(message)
+            except json.JSONDecodeError:
+                body = {"message": message}
+            detail = _error_detail(body)
+            if error.status in (401, 403):
+                raise AuthenticationError(detail) from error
+            if error.status == 429:
+                headers: Mapping[str, str] = error.headers or {}
+                raise ThrottlingError(
+                    detail, next_access_time=headers.get("Retry-After")
+                ) from error
+            if error.status == 409:
+                raise LimitReached(detail) from error
+            raise EnedisException(detail) from error
         except (ClientError, socket.gaierror) as error:
             raise HttpRequestError(
                 "Error occurred while communicating with MyElectricalData."
@@ -90,16 +226,8 @@ class EnedisAuth:
             return await response.text()
 
         try:
-            result = await response.json()
+            return await response.json()
         except (ClientError, ValueError) as error:
             raise PayloadError(
                 "Malformed JSON response from MyElectricalData."
             ) from error
-
-        # The gateway most commonly signals throttling with an HTTP 200
-        # status and a body carrying the APIM error code 900804, so it never
-        # reaches ``raise_for_status``. Surface it as a dedicated exception.
-        if (throttled := _throttling_error(result)) is not None:
-            raise throttled
-
-        return result

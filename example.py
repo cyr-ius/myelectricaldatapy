@@ -23,16 +23,18 @@ logger.addHandler(ch)
 with open("./secrets.yaml", encoding="UTF-8") as file:
     secrets = yaml.safe_load(file)
 
-TOKEN = secrets["TOKEN"]
+CLIENT_ID = secrets["CLIENT_ID"]
+CLIENT_SECRET = secrets["CLIENT_SECRET"]
 PDL = secrets["PDL"]
 
 
 async def async_main() -> None:
     """Main function."""
 
-    api = Enedis(token=TOKEN)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
 
     try:
+        logger.info(await api.async_get_pdls())
         start = local_now() - timedelta(days=7)
         end = local_now()
         data = await api.async_fetch_datas("consumption_load_curve", PDL, start, end)
@@ -46,7 +48,7 @@ async def async_main() -> None:
 
     await api.async_close()
 
-    myPdl = EnedisByPDL(PDL, TOKEN)
+    myPdl = EnedisByPDL(PDL, CLIENT_ID, CLIENT_SECRET)
     try:
         await myPdl.async_update()
         logger.info(myPdl.stats)

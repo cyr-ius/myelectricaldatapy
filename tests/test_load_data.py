@@ -26,14 +26,18 @@ from myelectricaldatapy.types import DataCollect
 from myelectricaldatapy.tz import LOCAL_TIMEZONE
 
 from . import load_fixture
-from .consts import PDL, TOKEN
+from .consts import CLIENT_ID, CLIENT_SECRET, PDL
 
 
 @freeze_time("2023-01-23")
 async def test_subscription(mock_enedis: Mock, session) -> None:
     """Test subscription compute."""
     api = EnedisByPDL(
-        pdl=PDL, token=TOKEN, session=session, subscription=Subscription.HPHC
+        pdl=PDL,
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        session=session,
+        subscription=Subscription.HPHC,
     )
     assert api.has_offpeak_hours_subscription is True
 
@@ -41,7 +45,9 @@ async def test_subscription(mock_enedis: Mock, session) -> None:
 @freeze_time("2023-01-23")
 async def test_address(mock_enedis: Mock, session) -> None:
     """Test subscription compute."""
-    api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
     await api.async_update()
     assert api.address.usage_point_id == "01234567890"
 
@@ -49,7 +55,9 @@ async def test_address(mock_enedis: Mock, session) -> None:
 @freeze_time("2023-01-23")
 async def test_contract(mock_enedis: Mock, session) -> None:
     """Test subscription compute."""
-    api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
     await api.async_update()
     assert api.contract.segment == "C5"
 
@@ -57,11 +65,13 @@ async def test_contract(mock_enedis: Mock, session) -> None:
 @freeze_time("2023-01-23")
 async def test_offpeak_intervals(mock_enedis: Mock, session) -> None:
     """Test subscription compute."""
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     await api.async_get_contract(PDL)
     assert isinstance(api.offpeaks[0], tuple)
 
-    api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
     await api.async_update()
     assert isinstance(api.offpeak_intervals[0], tuple)
 
@@ -69,11 +79,13 @@ async def test_offpeak_intervals(mock_enedis: Mock, session) -> None:
 @freeze_time("2023-01-23")
 async def test_ecowatt(mock_enedis: Mock, session) -> None:
     """Test get ecowatt."""
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     resultat = await api.async_get_ecowatt()
     assert resultat["2023-01-22"].value == 1
 
-    mypdl = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+    mypdl = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
     mypdl.set_ecowatt_subscription(True)
     await mypdl.async_update()
     assert mypdl.ecowatt_day.message == "Pas d’alerte."
@@ -83,7 +95,7 @@ async def test_ecowatt(mock_enedis: Mock, session) -> None:
 async def test_invalid_ecowatt(mock_enedis: Mock, session) -> None:
     """Test ecowatt."""
 
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     resultat = await api.async_get_ecowatt()
     assert resultat.get("2023-01-22") is None
 
@@ -91,12 +103,16 @@ async def test_invalid_ecowatt(mock_enedis: Mock, session) -> None:
 @freeze_time("2023-3-3")
 async def test_tempoday(mock_enedis: Mock, session) -> None:
     """Test get tempo day."""
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     resultat = await api.async_get_tempo()
     assert resultat["2023-03-01"] == "blue"
 
     mypdl = EnedisByPDL(
-        pdl=PDL, token=TOKEN, session=session, subscription=Subscription.TEMPO
+        pdl=PDL,
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        session=session,
+        subscription=Subscription.TEMPO,
     )
     mypdl.set_data_fetch(DETAIL_CONSUM)
     await mypdl.async_update()
@@ -108,7 +124,11 @@ async def test_tempoday(mock_enedis: Mock, session) -> None:
 async def test_tempo_infos(mock_enedis: Mock, session) -> None:
     """Test get tempo day."""
     api = EnedisByPDL(
-        pdl=PDL, token=TOKEN, session=session, subscription=Subscription.TEMPO
+        pdl=PDL,
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        session=session,
+        subscription=Subscription.TEMPO,
     )
     await api.async_update()
     assert api.tempo_days.red == 5
@@ -125,7 +145,7 @@ async def test_check_offpeak(mock_enedis, session) -> None:
     Enedis.async_get_contract runs and populates self.offpeaks.
     """
 
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     assert await api.async_has_offpeak(PDL) is True
 
     # 03:00 falls inside the 01:30-08:00 off-peak window
@@ -157,7 +177,7 @@ async def test_check_offpeak(mock_enedis, session) -> None:
 
 async def test_valid_access(mock_enedis: Mock, session) -> None:  # pylint: disable=unused-argument
     """Test access."""
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     resultat = await api.async_valid_access(PDL)
     assert resultat.valid is True
 
@@ -169,7 +189,7 @@ async def test_valid_access(mock_enedis: Mock, session) -> None:  # pylint: disa
 async def test_invalid_access(mock_enedis: Mock, session) -> None:
     """Test access."""
 
-    api = Enedis(token=TOKEN, session=session)
+    api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
     resultat = await api.async_valid_access(PDL)
     assert resultat.quota_reached is True
 
@@ -179,7 +199,7 @@ async def test_fetch_data(mock_enedis, session) -> None:
     with patch.object(
         myelectricaldatapy.auth.EnedisAuth, "async_request", return_value=mock_enedis
     ):
-        api = Enedis(token=TOKEN, session=session)
+        api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
         resultat = await api.async_fetch_datas(
             service=DETAIL_CONSUM,
             pdl=PDL,
@@ -198,7 +218,9 @@ async def test_force_refresh(
 ) -> None:
     """Test refresh object."""
 
-    api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
     api.set_data_fetch(DETAIL_CONSUM)
     await api.async_update()
     save_refresh = api.last_refresh
@@ -218,7 +240,9 @@ async def test_exception(
         "async_valid_access",
         side_effect=LimitReached(500, {"detail": "Limit reached"}),
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DETAIL_CONSUM)
         try:
             await api.async_update()
@@ -232,7 +256,9 @@ async def test_exception(
         "async_get_details_consumption",
         side_effect=LimitReached(500, {"detail": "Limit reached"}),
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DETAIL_CONSUM)
         try:
             await api.async_update()
@@ -246,7 +272,9 @@ async def test_exception(
         "async_get_details_consumption",
         side_effect=EnedisException(500, {"detail": "Error"}),
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DETAIL_CONSUM)
         api.set_data_fetch("daily_production")
         try:
@@ -262,18 +290,13 @@ async def test_details_throttling_propagates(
     mock_access,
     session,
 ) -> None:
-    """A ThrottlingError raised while fetching a details chunk must reach the caller.
+    """A ThrottlingError raised while fetching a load curve must reach the caller.
 
     Regression test: ``Enedis._async_get_details`` used to catch every
-    ``EnedisException`` per 7-day chunk and only log it, so callers (and
-    their ``next_access_time`` back-off logic) never saw the throttling.
-    Deliberately bypasses the ``mock_enedis`` fixture, which stubs
-    ``async_get_details_consumption`` wholesale and would skip the internal
-    per-chunk loop this test targets.
+    ``EnedisException`` and only log it, so callers (and their
+    ``next_access_time`` back-off logic) never saw the throttling.
     """
-    throttling = ThrottlingError(
-        "Throttled", next_access_time="2026-Sep-05 16:00:00+0000 UTC"
-    )
+    throttling = ThrottlingError("Throttled", next_access_time="2026-12-12T15:00:00Z")
     with (
         patch.object(
             myelectricaldatapy.Enedis,
@@ -281,79 +304,57 @@ async def test_details_throttling_propagates(
             return_value=mock_access,
         ),
         patch.object(
-            myelectricaldatapy.Enedis,
-            "async_fetch_datas",
+            myelectricaldatapy.auth.EnedisAuth,
+            "async_request",
             side_effect=throttling,
         ),
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DETAIL_CONSUM)
         with pytest.raises(ThrottlingError) as exc_info:
             await api.async_update()
-        assert exc_info.value.next_access_time == "2026-Sep-05 16:00:00+0000 UTC"
+        assert exc_info.value.next_access_time == "2026-12-12T15:00:00Z"
 
 
-async def test_details_partial_progress_kept_on_throttle(
-    mock_access,
-    session,
-) -> None:
-    """Chunks fetched before a mid-range throttle must not be discarded.
-
-    Regression test: once ``_async_get_details`` correctly re-raises on a
-    throttled chunk (see ``test_details_throttling_propagates``), it still
-    discarded whatever earlier 7-day chunks it had already collected in the
-    same call, forcing the next cycle to re-request the whole range -- and
-    hit the same quota wall again -- instead of making forward progress.
-    """
-    first_chunk = {
-        "meter_reading": {
-            "interval_reading": [
-                {"value": "1000", "date": "2023-01-01 00:30:00"},
-            ]
-        }
-    }
-    throttling = ThrottlingError(
-        "Throttled", next_access_time="2026-Sep-05 16:00:00+0000 UTC"
-    )
-
-    with (
-        patch.object(
-            myelectricaldatapy.Enedis,
-            "async_valid_access",
-            return_value=mock_access,
-        ),
-        # Contract/address lookups also go through `async_fetch_datas`; stub
-        # them directly so they don't consume the chunk side_effect below.
-        patch.object(
-            myelectricaldatapy.Enedis, "async_get_contract", return_value=None
-        ),
-        patch.object(myelectricaldatapy.Enedis, "async_get_address", return_value=None),
-        patch.object(
-            myelectricaldatapy.Enedis,
-            "async_fetch_datas",
-            side_effect=[first_chunk, throttling],
-        ),
-    ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
-        # 14 days split into 7-day chunks: the first succeeds, the second
-        # (and last) throttles.
-        api.set_data_fetch(
-            DETAIL_CONSUM,
-            start=dt.strptime("2023-01-01", "%Y-%m-%d").replace(tzinfo=LOCAL_TIMEZONE),
-            end=dt.strptime("2023-01-15", "%Y-%m-%d").replace(tzinfo=LOCAL_TIMEZONE),
+async def test_details_use_one_batch_call(session) -> None:
+    """A load curve over any range is fetched with one ``batch`` call."""
+    payload = json.loads(load_fixture("detail.json"))
+    with patch.object(
+        myelectricaldatapy.auth.EnedisAuth, "async_request", return_value=payload
+    ) as request:
+        api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
+        data = await api.async_get_details_consumption(
+            PDL,
+            dt(2023, 1, 1, tzinfo=LOCAL_TIMEZONE),
+            dt(2023, 3, 1, tzinfo=LOCAL_TIMEZONE),
         )
-        with pytest.raises(ThrottlingError) as exc_info:
-            await api.async_update()
 
-    # The exception itself carries what was already collected...
-    partial = exc_info.value.partial_data
-    assert partial is not None
-    assert len(partial.meter_reading.interval_reading) == 1
+    request.assert_awaited_once_with(
+        path=f"/enedis/consumption/detail/batch/{PDL}",
+        params={"start": "2023-01-01", "end": "2023-03-01", "use_cache": "true"},
+    )
+    assert len(data.meter_reading.interval_reading) == 144
+    assert data.meter_reading.interval_reading[0].date == "2023-03-01 00:00:00"
 
-    # ...and it was persisted onto the fetch params, so `api.stats` (read by
-    # callers unconditionally, even after this exception) reflects it
-    # instead of coming back empty.
-    assert api._params[ATTR_CONSUM]["data"]
+
+async def test_details_other_error_returns_none(session) -> None:
+    """A non-quota error (e.g. NO_DATA before activation) is logged, not raised."""
+    with patch.object(
+        myelectricaldatapy.auth.EnedisAuth,
+        "async_request",
+        side_effect=EnedisException("No consumption data available"),
+    ):
+        api = Enedis(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session)
+        assert (
+            await api.async_get_details_consumption(
+                PDL,
+                dt(2023, 1, 1, tzinfo=LOCAL_TIMEZONE),
+                dt(2023, 1, 8, tzinfo=LOCAL_TIMEZONE),
+            )
+            is None
+        )
 
 
 # --- refetch when the requested range moves (hass-myelectricaldata#155) -------
@@ -374,7 +375,9 @@ async def test_moved_start_is_fetched_again_the_same_day(
     with patch.object(
         myelectricaldatapy.Enedis, "async_get_daily_consumption", return_value=DAILY
     ) as fetch:
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DAILY_CONSUM, start=_local_day("2023-03-05"))
         await api.async_update()
         assert fetch.call_count == 1
@@ -410,7 +413,9 @@ async def test_moved_start_only_refetches_its_own_mode(
             return_value=DAILY,
         ) as production,
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DAILY_CONSUM, start=_local_day("2023-03-05"))
         api.set_data_fetch(DAILY_PROD, start=_local_day("2023-03-05"))
         await api.async_update()
@@ -434,7 +439,9 @@ async def test_collected_range_is_fetched_again_after_midnight(
             return_value=DAILY,
         ) as fetch,
     ):
-        api = EnedisByPDL(pdl=PDL, token=TOKEN, session=session)
+        api = EnedisByPDL(
+            pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+        )
         api.set_data_fetch(DAILY_CONSUM, start=_local_day("2023-03-05"))
         await api.async_update()
         assert fetch.call_count == 1

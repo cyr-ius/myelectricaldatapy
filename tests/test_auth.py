@@ -1,110 +1,212 @@
-"""Tests for the low-level Enedis auth layer."""
+"""Tests for the low-level MyElectricalData auth layer."""
 
 from __future__ import annotations
 
+from datetime import timedelta
 import json
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from aiohttp import ClientResponseError
+from freezegun import freeze_time
 import pytest
 
-from myelectricaldatapy import EnedisException, LimitReached, ThrottlingError
-from myelectricaldatapy.auth import EnedisAuth
+from myelectricaldatapy import (
+    AuthenticationError,
+    EnedisException,
+    LimitReached,
+    ThrottlingError,
+)
+from myelectricaldatapy.auth import URL, EnedisAuth
 
-from .consts import TOKEN
+from .consts import CLIENT_ID, CLIENT_SECRET
 
-THROTTLE_PAYLOAD = {
-    "code": "900804",
-    "message": "Message throttled out",
-    "description": (
-        "You have exceeded your quota .You can access API after "
-        "2026-Sep-05 16:00:00+0000 UTC"
-    ),
-    "nextAccessTime": "2026-Sep-05 16:00:00+0000 UTC",
+TOKEN_PAYLOAD = {
+    "access_token": "jwt-1",
+    "token_type": "bearer",
+    "expires_in": 2592000,
 }
 
 
-def _mock_session(payload: dict, status: int = 200) -> MagicMock:
-    """Return a session whose request yields ``payload`` with the given status."""
+def _response(
+    payload: Any, status: int = 200, headers: dict | None = None
+) -> MagicMock:
+    """Return a mocked aiohttp response carrying ``payload``."""
     body = json.dumps(payload).encode()
     response = MagicMock()
     response.read = AsyncMock(return_value=body)
-    response.raise_for_status = MagicMock()
     response.headers = {"Content-Type": "application/json"}
-    response.status = status
     response.json = AsyncMock(return_value=payload)
+    if status >= 400:
+        response.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(
+                request_info=None,
+                history=(),
+                status=status,
+                headers={"Content-Type": "application/json", **(headers or {})},
+            )
+        )
+    else:
+        response.raise_for_status = MagicMock()
+    return response
+
+
+def _session(*responses: MagicMock) -> MagicMock:
+    """Return a session answering each request with the next response."""
     session = MagicMock()
-    session.request = AsyncMock(return_value=response)
+    session.request = AsyncMock(side_effect=list(responses))
     return session
 
 
-async def test_throttling_returns_dedicated_exception() -> None:
-    """An HTTP 200 throttling body is raised as :class:`ThrottlingError`."""
-    auth = EnedisAuth(_mock_session(THROTTLE_PAYLOAD), TOKEN)
-
-    with pytest.raises(ThrottlingError) as excinfo:
-        await auth.async_request("/valid_access/01234567890")
-
-    error = excinfo.value
-    assert error.next_access_time == "2026-Sep-05 16:00:00+0000 UTC"
-    assert isinstance(error, LimitReached)
-    assert isinstance(error, EnedisException)
+def _auth(session: MagicMock) -> EnedisAuth:
+    return EnedisAuth(session, CLIENT_ID, CLIENT_SECRET)
 
 
-async def test_regular_payload_is_returned() -> None:
-    """A normal JSON body is passed through untouched."""
-    auth = EnedisAuth(_mock_session({"valid": True}), TOKEN)
+async def test_token_exchange_and_bearer_header() -> None:
+    """Credentials are exchanged for a token sent as ``Bearer``; data is unwrapped."""
+    session = _session(
+        _response(TOKEN_PAYLOAD),
+        _response({"success": True, "data": [{"usage_point_id": "1"}]}),
+    )
+    auth = _auth(session)
 
-    assert await auth.async_request("/valid_access/01234567890") == {"valid": True}
+    assert await auth.async_request("/pdl") == [{"usage_point_id": "1"}]
+
+    token_call, data_call = session.request.call_args_list
+    assert token_call.args == ("post", f"{URL}/accounts/token")
+    assert token_call.kwargs["data"] == {
+        "grant_type": "client_credentials",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+    }
+    assert data_call.args == ("get", f"{URL}/pdl")
+    assert data_call.kwargs["headers"]["Authorization"] == "Bearer jwt-1"
 
 
-def _mock_error_session(payload: dict, status: int) -> MagicMock:
-    """Return a session whose request fails ``raise_for_status`` with ``payload``.
+async def test_token_is_reused_until_expiry() -> None:
+    """The token is cached, then renewed shortly before it expires."""
+    data = {"success": True, "data": {}}
+    with freeze_time("2026-12-12") as frozen:
+        session = _session(
+            _response({**TOKEN_PAYLOAD, "expires_in": 3600}),
+            _response(data),
+            _response(data),
+            _response({**TOKEN_PAYLOAD, "access_token": "jwt-2"}),
+            _response(data),
+        )
+        auth = _auth(session)
 
-    Mirrors a gateway that returns the throttling body under a non-200
-    status instead of the (more commonly observed) HTTP 200 success path.
-    """
-    body = json.dumps(payload).encode()
-    response = MagicMock()
-    response.read = AsyncMock(return_value=body)
-    response.raise_for_status = MagicMock(
-        side_effect=ClientResponseError(
-            request_info=None,
-            history=(),
-            status=status,
-            headers={"Content-Type": "application/json"},
+        await auth.async_request("/pdl")
+        await auth.async_request("/pdl")
+        frozen.tick(timedelta(minutes=56))
+        await auth.async_request("/pdl")
+
+    paths = [call.args[1] for call in session.request.call_args_list]
+    assert paths == [f"{URL}/accounts/token", f"{URL}/pdl", f"{URL}/pdl"] * 1 + [
+        f"{URL}/accounts/token",
+        f"{URL}/pdl",
+    ]
+    assert auth.access_token == "jwt-2"
+
+
+async def test_rejected_token_is_renewed_once() -> None:
+    """A 401 on a data call triggers one new token exchange and a retry."""
+    session = _session(
+        _response(TOKEN_PAYLOAD),
+        _response({"detail": "Could not validate credentials"}, status=401),
+        _response({**TOKEN_PAYLOAD, "access_token": "jwt-2"}),
+        _response({"success": True, "data": "ok"}),
+    )
+    auth = _auth(session)
+
+    assert await auth.async_request("/pdl") == "ok"
+    last = session.request.call_args_list[-1]
+    assert last.kwargs["headers"]["Authorization"] == "Bearer jwt-2"
+
+
+async def test_invalid_credentials() -> None:
+    """Wrong client credentials raise :class:`AuthenticationError`."""
+    auth = _auth(_session(_response({"detail": "Invalid client credentials"}, 401)))
+
+    with pytest.raises(AuthenticationError, match="Invalid client credentials"):
+        await auth.async_request("/pdl")
+
+
+async def test_quota_refusal_in_200_body() -> None:
+    """A ``success: false`` quota refusal is raised as :class:`ThrottlingError`."""
+    auth = _auth(
+        _session(
+            _response(TOKEN_PAYLOAD),
+            _response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "ENEDIS_RATE_LIMITED",
+                        "message": "Quota Enedis atteint",
+                        "retry_at": "2026-12-12T15:00:00Z",
+                    },
+                }
+            ),
         )
     )
-    session = MagicMock()
-    session.request = AsyncMock(return_value=response)
-    return session
-
-
-async def test_throttling_recognized_under_error_status() -> None:
-    """The throttling body must be recognized even under a non-200 status.
-
-    Regression test: the throttle signature (APIM code 900804) was only
-    checked in the HTTP-200 success path, so the very same body arriving
-    under an error status (anything other than 409) fell through to a bare
-    ``EnedisException`` instead of ``ThrottlingError`` -- losing
-    ``next_access_time`` and the caller's ability to back off correctly.
-    """
-    auth = EnedisAuth(_mock_error_session(THROTTLE_PAYLOAD, status=429), TOKEN)
 
     with pytest.raises(ThrottlingError) as excinfo:
-        await auth.async_request("/valid_access/01234567890")
+        await auth.async_request("/enedis/consumption/daily/01234567890")
 
-    assert excinfo.value.next_access_time == "2026-Sep-05 16:00:00+0000 UTC"
+    assert excinfo.value.next_access_time == "2026-12-12T15:00:00Z"
+    assert isinstance(excinfo.value, LimitReached)
 
 
-async def test_non_throttling_error_status_unchanged() -> None:
-    """A genuine (non-throttle) error body under a non-409 status is unchanged."""
-    auth = EnedisAuth(
-        _mock_error_session({"detail": "Something else went wrong"}, status=400),
-        TOKEN,
+async def test_http_429_is_throttling() -> None:
+    """An HTTP 429 is raised as :class:`ThrottlingError` with ``Retry-After``."""
+    auth = _auth(
+        _session(
+            _response(TOKEN_PAYLOAD),
+            _response({"detail": "Too many requests"}, 429, {"Retry-After": "120"}),
+        )
     )
 
-    with pytest.raises(EnedisException) as excinfo:
-        await auth.async_request("/valid_access/01234567890")
+    with pytest.raises(ThrottlingError) as excinfo:
+        await auth.async_request("/pdl")
+
+    assert excinfo.value.next_access_time == "120"
+
+
+async def test_other_failure_is_enedis_exception() -> None:
+    """A non-quota ``success: false`` body is a plain :class:`EnedisException`."""
+    auth = _auth(
+        _session(
+            _response(TOKEN_PAYLOAD),
+            _response(
+                {
+                    "success": False,
+                    "error": {"code": "ENEDIS_ERROR", "message": "ADAM-ERR0123"},
+                }
+            ),
+        )
+    )
+
+    with pytest.raises(EnedisException, match="ADAM-ERR0123") as excinfo:
+        await auth.async_request("/enedis/contract/01234567890")
 
     assert not isinstance(excinfo.value, LimitReached)
+
+
+async def test_partial_data_is_returned() -> None:
+    """``PARTIAL_DATA`` still carries usable data."""
+    auth = _auth(
+        _session(
+            _response(TOKEN_PAYLOAD),
+            _response(
+                {
+                    "success": True,
+                    "data": {"meter_reading": {}},
+                    "error": {"code": "PARTIAL_DATA", "message": "cached only"},
+                }
+            ),
+        )
+    )
+
+    assert await auth.async_request("/enedis/consumption/detail/1") == {
+        "meter_reading": {}
+    }

@@ -21,20 +21,26 @@ class LimitReached(EnedisException):
 class ThrottlingError(LimitReached):
     """Raised when MyElectricalData throttles the request.
 
-    The gateway answers with an HTTP 200 status and a body such as::
+    The gateway answers either with HTTP 429 or with an HTTP 200 status and a
+    body such as::
 
-        {"code": "900804", "message": "Message throttled out",
-         "description": "You have exceeded your quota ...",
-         "nextAccessTime": "2026-Sep-05 16:00:00+0000 UTC"}
+        {"success": false,
+         "error": {"code": "ENEDIS_RATE_LIMITED", "message": "...",
+                   "retry_at": "2026-12-12T15:00:00Z"}}
 
-    ``next_access_time`` carries the raw ``nextAccessTime`` string when the
-    payload provides it, so callers can back off until the quota resets.
+    ``next_access_time`` carries the raw ``retry_at`` value (or the
+    ``Retry-After`` header of a 429) when provided, so callers can back off
+    until the quota resets.
     """
 
     def __init__(self, detail: Any, next_access_time: str | None = None) -> None:
         """Init."""
         super().__init__(detail)
         self.next_access_time = next_access_time
+
+
+class AuthenticationError(EnedisException):
+    """Raised when the client credentials or the access token are rejected."""
 
 
 class TimeoutExceededError(EnedisException):

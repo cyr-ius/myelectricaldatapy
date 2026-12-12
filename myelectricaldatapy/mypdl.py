@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from .analytics import EnedisAnalytics
 from .api import Enedis
+from .auth import URL
 from .const import (
     ATTR_CONSUM,
     ATTR_CUM_PRICE,
@@ -70,13 +71,18 @@ class EnedisByPDL:
     def __init__(
         self,
         pdl: str,
-        token: str,
+        client_id: str,
+        client_secret: str,
         subscription: Subscription = Subscription.STANDARD,
         session: ClientSession | None = None,
         timeout: int = 30,
         timezone: _tzinfo | None = None,
+        base_url: str = URL,
     ) -> None:
         """Initialize.
+
+        client_id / client_secret: the OAuth 2.0 credentials shown in the
+            "Mon compte" page of MyElectricalData.
 
         timezone: the timezone to interpret naive datetimes in (e.g. Home
             Assistant's hass.config.time_zone / dt_util.get_default_time_zone()).
@@ -84,7 +90,7 @@ class EnedisByPDL:
             match the consuming application's configured timezone.
         """
         session = ClientSession() if session is None else session
-        self._api: Enedis = Enedis(token, session, timeout)
+        self._api: Enedis = Enedis(client_id, client_secret, session, timeout, base_url)
         self.pdl = pdl
         self._timezone = timezone
         self._connected: bool = False
@@ -188,7 +194,11 @@ class EnedisByPDL:
         stats: dict[str, Any] = {}
         for mode, params in self._params.items():
             data = params.get("data", [])
-            analytics = EnedisAnalytics(data, timezone=self._timezone)
+            # The v2 gateway already stamps load curve points at the START
+            # of their interval: shifting them again would move them 30 min early.
+            analytics = EnedisAnalytics(
+                data, timezone=self._timezone, shift_to_interval_start=False
+            )
             resultat = analytics.get_data_analytics(
                 convertKwh=self._convert_kwh,
                 intervals=params.get(ATTR_INTERVALS, []),
