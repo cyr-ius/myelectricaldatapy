@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from datetime import date, datetime as dt, timedelta, tzinfo as _tzinfo
 import logging
+import re
 from typing import Any, Literal
 
 from aiohttp import ClientSession
@@ -38,6 +39,7 @@ from .types import (
     EcowattDay,
     EcowattMapping,
     EnergyCollect,
+    EnergyOffer,
     Mode,
     Prices,
     Subscription,
@@ -113,6 +115,7 @@ class EnedisByPDL:
         self.tempo_historics: TempoMapping | None = None
         self.tempo_days: TempoDays | None = None
         self.tempo_prices: Prices | None = None
+        self.offer: EnergyOffer | None = None
 
         if timezone is not None:
             set_local_timezone(timezone)
@@ -179,14 +182,26 @@ class EnedisByPDL:
         )
 
     @property
+    def power_kva(self) -> int | None:
+        """Subscribed power of the contract in kVA (``"9 kVA"`` -> ``9``)."""
+        power = self.contract.subscribed_power if self.contract else None
+        match = re.match(r"\s*(\d+)", power or "")
+        return int(match.group(1)) if match else None
+
+    @property
     def prod_prices(self) -> Prices | None:
         """Production resel price."""
         return self._params.get(ATTR_PROD, {}).get(ATTR_PRICES)
 
     @property
+    def offer_prices(self) -> Prices | None:
+        """Prices (with subscription) of the offer selected on MyElectricalData."""
+        return self.offer.to_prices() if self.offer is not None else None
+
+    @property
     def consum_prices(self) -> Prices | None:
-        """Consumption prices."""
-        return self._params.get(ATTR_CONSUM, {}).get(ATTR_PRICES)
+        """Consumption prices: the ones given to set_data_fetch, else the offer's."""
+        return self._params.get(ATTR_CONSUM, {}).get(ATTR_PRICES) or self.offer_prices
 
     @property
     def stats(self) -> dict[str, Any]:
@@ -194,6 +209,7 @@ class EnedisByPDL:
         stats: dict[str, Any] = {}
         for mode, params in self._params.items():
             data = params.get("data", [])
+            prices = self.consum_prices if mode == ATTR_CONSUM else self.prod_prices
             # The v2 gateway already stamps load curve points at the START
             # of their interval: shifting them again would move them 30 min early.
             analytics = EnedisAnalytics(
@@ -204,7 +220,7 @@ class EnedisByPDL:
                 intervals=params.get(ATTR_INTERVALS, []),
                 groupby=True,
                 summary=True,
-                prices=_dump(params.get(ATTR_PRICES)),
+                prices=_dump(prices),
                 cum_value=_dump(params.get(ATTR_CUM_VALUE)),
                 cum_price=_dump(params.get(ATTR_CUM_PRICE)),
                 start_date=params.get(ATTR_START),
@@ -234,6 +250,7 @@ class EnedisByPDL:
         self.tempo_historics = None
         self.tempo_days = None
         self.tempo_prices = None
+        self.offer = None
 
     async def async_update(self, force_refresh: bool = False) -> None:
         """Update data."""
@@ -271,6 +288,12 @@ class EnedisByPDL:
                 except EnedisException as error:
                     logger.warning(error)
 
+            if self.offer is None and self.has_collected is False:
+                try:
+                    self.offer = await self._api.async_get_selected_offer(self.pdl)
+                except EnedisException as error:
+                    logger.warning(error)
+
             if self.ecowatt is None and self.has_ecowatt_subscription:
                 self.ecowatt = await self._api.async_get_ecowatt(start, end)
 
@@ -285,7 +308,12 @@ class EnedisByPDL:
                 self.tempo_historics = await self._api.async_get_tempo(start, end)
 
             if self.tempo_prices is None and self.has_tempo_subscription:
-                self.tempo_prices = await self._api.async_get_tempo_prices()
+                if self.offer is not None and self.offer.offer_type == "TEMPO":
+                    self.tempo_prices = self.offer_prices
+                else:
+                    self.tempo_prices = await self._api.async_get_tempo_prices(
+                        power_kva=self.power_kva
+                    )
 
             if self.tempo_days is None and self.has_tempo_subscription:
                 self.tempo_days = await self._api.async_get_tempo_days()

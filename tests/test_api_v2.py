@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from freezegun import freeze_time
 import pytest
 
-from myelectricaldatapy import Enedis, EnedisException, tz
+from myelectricaldatapy import Enedis, EnedisException, EnergyOffer, tz
 from myelectricaldatapy.auth import EnedisAuth
 
 from .consts import CLIENT_ID, CLIENT_SECRET, PDL
@@ -107,32 +107,143 @@ async def test_tempo_remaining_days(api: Enedis) -> None:
     }
 
 
+PROVIDERS = [
+    {"id": "p1", "name": "Other"},
+    {"id": "p2", "name": "EDF", "website": "https://www.edf.fr"},
+]
+TEMPO_OFFER = {
+    "id": "o2",
+    "provider_id": "p2",
+    "name": "Tempo",
+    "offer_type": "TEMPO",
+    "power_kva": 9,
+    "subscription_price": "16.21000",
+    "is_active": True,
+    "tempo_blue_hc": 0.1325,
+    "tempo_blue_hp": 0.1612,
+    "tempo_white_hc": 0.1499,
+    "tempo_white_hp": 0.1871,
+    "tempo_red_hc": 0.1575,
+    "tempo_red_hp": "0.7060",
+}
+OFFERS = [
+    {"offer_type": "BASE", "base_price": 0.2},  # malformed: no id, skipped
+    {
+        "id": "o1",
+        "name": "Tarif Bleu",
+        "offer_type": "BASE",
+        "power_kva": 6,
+        "subscription_price": "15.86000",
+        "base_price": "0.19400",
+    },
+    {
+        "id": "o3",
+        "name": "Tarif Bleu",
+        "offer_type": "HC_HP",
+        "power_kva": 9,
+        "subscription_price": "19.88000",
+        "hc_price": "0.16500",
+        "hp_price": "0.22310",
+    },
+    {**TEMPO_OFFER, "id": "o4", "power_kva": 6, "subscription_price": "12.00"},
+    TEMPO_OFFER,
+    {**TEMPO_OFFER, "id": "old", "is_active": False},
+    {"id": "o5", "offer_type": "SEASONAL", "power_kva": 9},
+]
+
+
+async def test_providers(api: Enedis) -> None:
+    api.async_request = _routes(**{"/energy/providers": PROVIDERS})
+    providers = await api.async_get_providers()
+    assert [provider.name for provider in providers] == ["Other", "EDF"]
+    assert (await api.async_get_provider("edf")).id == "p2"
+    assert (await api.async_get_provider("p1")).name == "Other"
+    assert await api.async_get_provider("Unknown") is None
+
+
+async def test_offers_filters(api: Enedis) -> None:
+    mock = _routes(**{"/energy/providers": PROVIDERS, "/energy/offers": OFFERS})
+    api.async_request = mock
+
+    offers = await api.async_get_offers("EDF")
+    assert mock.await_args.kwargs["params"] == {"provider_id": "p2"}
+    assert [offer.id for offer in offers] == ["o1", "o3", "o4", "o2", "o5"]
+
+    offers = await api.async_get_offers("EDF", "tempo", power_kva=9)
+    assert [offer.id for offer in offers] == ["o2"]
+    assert offers[0].subscription_price == 16.21
+
+    offers = await api.async_get_offers(name="tarif bleu", offer_type="HC_HP")
+    assert [offer.id for offer in offers] == ["o3"]
+
+    offers = await api.async_get_offers(include_history=True)
+    assert mock.await_args.kwargs["params"] == {"include_history": "true"}
+    assert "old" in [offer.id for offer in offers]
+
+    assert (await api.async_get_offer("old")).is_active is False
+    assert await api.async_get_offers("Unknown") == []
+
+
+async def test_offer_to_prices() -> None:
+    offers = {item["id"]: EnergyOffer.model_validate(item) for item in OFFERS[1:]}
+
+    base = offers["o1"].to_prices()
+    assert (base.standard.price, base.offpeak, base.subscription) == (
+        0.194,
+        None,
+        15.86,
+    )
+
+    hphc = offers["o3"].to_prices()
+    assert (hphc.standard.price, hphc.offpeak.price) == (0.2231, 0.165)
+    assert hphc.subscription == 19.88
+
+    assert offers["o5"].to_prices() is None  # seasonal: not supported
+    no_price = EnergyOffer(id="x", offer_type="BASE")
+    assert no_price.to_prices() is None
+
+
+async def test_offer_prices(api: Enedis) -> None:
+    api.async_request = _routes(
+        **{"/energy/providers": PROVIDERS, "/energy/offers": OFFERS}
+    )
+    prices = await api.async_get_offer_prices("EDF", "HC_HP", power_kva=9)
+    assert prices.subscription == 19.88
+    assert await api.async_get_offer_prices("EDF", "HC_HP", power_kva=36) is None
+
+
+async def test_selected_offer(api: Enedis) -> None:
+    """The offer selected on the PDL is looked up, then in the history."""
+    calls: list[dict[str, str]] = []
+
+    async def request(path: str, method: str = "get", **kwargs: Any) -> Any:
+        if path == "/pdl":
+            return [
+                {"usage_point_id": PDL, "selected_offer_id": "old"},
+                {"usage_point_id": "other"},
+            ]
+        calls.append(kwargs["params"])
+        return OFFERS
+
+    api.async_request = AsyncMock(side_effect=request)
+    offer = await api.async_get_selected_offer(PDL)
+    assert offer.id == "old"
+    assert calls == [{}, {"include_history": "true"}]
+
+    assert await api.async_get_selected_offer("other") is None
+
+
 async def test_tempo_prices_from_offers(api: Enedis) -> None:
     api.async_request = _routes(
-        **{
-            "/energy/providers": [
-                {"id": "p1", "name": "Other"},
-                {"id": "p2", "name": "EDF"},
-            ],
-            "/energy/offers": [
-                {"offer_type": "BASE", "base_price": 0.2},
-                {
-                    "offer_type": "TEMPO",
-                    "is_active": True,
-                    "tempo_blue_hc": 0.1325,
-                    "tempo_blue_hp": 0.1612,
-                    "tempo_white_hc": 0.1499,
-                    "tempo_white_hp": 0.1871,
-                    "tempo_red_hc": 0.1575,
-                    "tempo_red_hp": "0.7060",
-                },
-            ],
-        }
+        **{"/energy/providers": PROVIDERS, "/energy/offers": OFFERS}
     )
     prices = await api.async_get_tempo_prices()
     assert prices.standard.blue == 0.1612
     assert prices.standard.red == 0.706
     assert prices.offpeak.white == 0.1499
+    # The subscription depends on the power: only given with it.
+    assert prices.subscription is None
+    assert (await api.async_get_tempo_prices(power_kva=9)).subscription == 16.21
 
 
 async def test_tempo_prices_without_provider(api: Enedis) -> None:

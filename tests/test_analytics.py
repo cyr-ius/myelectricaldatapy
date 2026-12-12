@@ -15,7 +15,9 @@ from myelectricaldatapy import (
     DAILY_PROD,
     DETAIL_CONSUM,
     EnedisByPDL,
+    EnergyOffer,
     LimitReached,
+    Prices,
     Subscription,
 )
 from myelectricaldatapy.analytics import EnedisAnalytics
@@ -67,6 +69,93 @@ async def test_standard_daily_consumption_with_prices(
 
     assert resultat[0]["notes"] == "standard"
     assert round(resultat[0]["price"], 2) == 7.15
+
+
+@freeze_time("2023-03-01")
+async def test_daily_consumption_with_subscription(mock_enedis: Mock, session) -> None:
+    """The monthly subscription is prorated per day and added to the price."""
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
+    api.set_data_fetch(DAILY_CONSUM, prices={**STANDARD_PRICE, "subscription": 31.0})
+    await api._async_fetch_data()
+    resultat = api.stats["consumption"]
+
+    days = resultat[0]["date"].days_in_month
+    assert resultat[0]["subscription"] == pytest.approx(31.0 / days)
+    assert resultat[0]["price"] == pytest.approx(
+        resultat[0]["value"] * 0.17 + 31.0 / days
+    )
+
+
+@freeze_time("2023-03-01")
+async def test_hphc_detail_consumption_with_subscription(
+    mock_enedis: Mock, session
+) -> None:
+    """Hourly rows of both notes share the monthly subscription."""
+    api = EnedisByPDL(
+        pdl=PDL,
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        session=session,
+        subscription="hphc",
+    )
+    api.set_data_fetch(
+        DETAIL_CONSUM,
+        prices={**HPHC_PRICE, "subscription": 24.0},
+        intervals=OFFPEAK_INTERVALS,
+    )
+    await api._async_fetch_data()
+    resultat = api.stats["consumption"]
+
+    for row in resultat:
+        fee = 24.0 / row["date"].days_in_month / 24
+        rate = 0.17 if row["notes"] == "standard" else 0.18
+        assert row["subscription"] == pytest.approx(fee)
+        assert row["price"] == pytest.approx(row["value"] * rate + fee)
+
+
+def test_subscription_must_be_positive() -> None:
+    """A negative subscription is rejected."""
+    with pytest.raises(ValueError):
+        Prices.model_validate({**STANDARD_PRICE, "subscription": -1})
+
+
+SELECTED_OFFER = EnergyOffer(
+    id="103a8a96",
+    name="Tarif Bleu",
+    offer_type="HC_HP",
+    power_kva=9,
+    subscription_price=19.88,
+    hc_price=0.1589,
+    hp_price=0.2142,
+)
+
+
+@freeze_time("2023-03-01")
+async def test_prices_from_selected_offer(mock_enedis: Mock, session) -> None:
+    """Without prices, consumption is priced with the selected offer."""
+    api = EnedisByPDL(
+        pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, session=session
+    )
+    api.set_data_fetch(DAILY_CONSUM)
+    with patch(
+        "myelectricaldatapy.Enedis.async_get_selected_offer",
+        return_value=SELECTED_OFFER,
+    ):
+        await api.async_update()
+    resultat = api.stats["consumption"]
+
+    assert api.offer is SELECTED_OFFER
+    assert api.consum_prices.subscription == 19.88
+    days = resultat[0]["date"].days_in_month
+    assert resultat[0]["price"] == pytest.approx(
+        resultat[0]["value"] * 0.2142 + 19.88 / days
+    )
+
+    # Prices given to set_data_fetch take precedence over the offer.
+    api.set_data_fetch(DAILY_CONSUM, prices=STANDARD_PRICE)
+    assert api.consum_prices.standard.price == 0.17
 
 
 @freeze_time("2023-03-01")

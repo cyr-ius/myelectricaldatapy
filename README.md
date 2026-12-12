@@ -71,25 +71,30 @@ Enedis(
 )
 ```
 
-| Method                                                       | Description                          |
-| ------------------------------------------------------------ | ------------------------------------ |
-| `async_fetch_datas(service, pdl, start=None, end=None)`      | Raw call to any Enedis service       |
-| `async_get_pdls()`                                           | PDL registered on the account        |
-| `async_valid_access(pdl)` / `async_has_access(pdl)`          | PDL registered and active            |
-| `async_get_contract(pdl)` / `async_get_contracts(pdl)`       | Contract(s)                          |
-| `async_get_address(pdl)` / `async_get_addresses(pdl)`        | Address(es)                          |
-| `async_get_identity(pdl)`                                    | Identity                             |
-| `async_get_daily_consumption(pdl, start, end)`               | Daily consumption (max 1095 days)    |
-| `async_get_daily_production(pdl, start, end)`                | Daily production (max 1095 days)     |
-| `async_get_details_consumption(pdl, start, end)`             | Load curve consumption (max 2 years) |
-| `async_get_details_production(pdl, start, end)`              | Load curve production (max 2 years)  |
-| `async_get_max_power(pdl, start, end)`                       | Max power                            |
-| `async_get_ecowatt(start=None, end=None)`                    | Ecowatt signals per local day        |
-| `async_get_tempo(start=None, end=None)`                      | Tempo day colors on a range          |
-| `async_get_tempo_days()`                                     | Tempo days left in the season        |
-| `async_get_tempo_prices(provider="EDF")`                     | Tempo prices from the offers list    |
-| `async_has_offpeak(pdl)` / `async_check_offpeak(pdl, start)` | Off-peak helpers                     |
-| `async_close()`                                              | Close the aiohttp session            |
+| Method                                                                                               | Description                                    |
+| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `async_fetch_datas(service, pdl, start=None, end=None)`                                              | Raw call to any Enedis service                 |
+| `async_get_pdls()`                                                                                   | PDL registered on the account                  |
+| `async_valid_access(pdl)` / `async_has_access(pdl)`                                                  | PDL registered and active                      |
+| `async_get_contract(pdl)` / `async_get_contracts(pdl)`                                               | Contract(s)                                    |
+| `async_get_address(pdl)` / `async_get_addresses(pdl)`                                                | Address(es)                                    |
+| `async_get_identity(pdl)`                                                                            | Identity                                       |
+| `async_get_daily_consumption(pdl, start, end)`                                                       | Daily consumption (max 1095 days)              |
+| `async_get_daily_production(pdl, start, end)`                                                        | Daily production (max 1095 days)               |
+| `async_get_details_consumption(pdl, start, end)`                                                     | Load curve consumption (max 2 years)           |
+| `async_get_details_production(pdl, start, end)`                                                      | Load curve production (max 2 years)            |
+| `async_get_max_power(pdl, start, end)`                                                               | Max power                                      |
+| `async_get_ecowatt(start=None, end=None)`                                                            | Ecowatt signals per local day                  |
+| `async_get_tempo(start=None, end=None)`                                                              | Tempo day colors on a range                    |
+| `async_get_tempo_days()`                                                                             | Tempo days left in the season                  |
+| `async_get_providers()` / `async_get_provider(provider)`                                             | Energy providers of the offers catalogue       |
+| `async_get_offers(provider=None, offer_type=None, power_kva=None, name=None, include_history=False)` | Offers of the catalogue, filtered              |
+| `async_get_offer(offer_id)`                                                                          | One offer by id                                |
+| `async_get_selected_offer(pdl)`                                                                      | Offer selected for the PDL on MyElectricalData |
+| `async_get_offer_prices(provider, offer_type, power_kva=None, name=None)`                            | `Prices` (with subscription) of an offer       |
+| `async_get_tempo_prices(provider="EDF", power_kva=None)`                                             | Tempo prices from the offers list              |
+| `async_has_offpeak(pdl)` / `async_check_offpeak(pdl, start)`                                         | Off-peak helpers                               |
+| `async_close()`                                                                                      | Close the aiohttp session                      |
 
 ## `EnedisByPDL`
 
@@ -122,9 +127,9 @@ Workflow:
 | `async_update(force_refresh=False)`                                                                                                                                               | Refresh access, contract, address, tempo, ecowatt, collects                                           |
 | `_async_fetch_data()`                                                                                                                                                             | Refresh only the registered collects                                                                  |
 | `stats`                                                                                                                                                                           | `dict` keyed by mode (`"consumption"` / `"production"`) with the computed analytics                   |
-| `access`, `contract`, `address`, `ecowatt`, `max_power`, `tempo`, `tempo_days`, `tempo_prices`                                                                                    | Last fetched models                                                                                   |
+| `access`, `contract`, `address`, `ecowatt`, `max_power`, `tempo`, `tempo_days`, `tempo_prices`, `offer`                                                                           | Last fetched models                                                                                   |
 | `is_connected`, `has_intervals`, `has_tempo_subscription`, `has_offpeak_hours_subscription`, `has_standard_subscription`, `has_ecowatt_subscription`, `has_maxpower_subscription` | Boolean state                                                                                         |
-| `ecowatt_day`, `tempo_day`, `consum_prices`, `prod_prices`                                                                                                                        | Convenience accessors for today                                                                       |
+| `ecowatt_day`, `tempo_day`, `consum_prices`, `prod_prices`, `offer_prices`, `power_kva`                                                                                           | Convenience accessors for today                                                                       |
 | `async_close()`                                                                                                                                                                   | Close the aiohttp session                                                                             |
 
 ## Timezone
@@ -174,13 +179,21 @@ async def main() -> None:
     api = EnedisByPDL(pdl=PDL, client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
 
     try:
-        # Off-peak intervals and per-interval prices are optional.
+        # Off-peak intervals and per-interval prices are optional. Without
+        # prices, consumption is priced with the offer selected for the PDL
+        # on MyElectricalData (subscription included).
+        # `subscription` is the monthly fee: it is spread over the days of
+        # each month and added to every `price` (also given in `subscription`).
         api.set_data_fetch(
             DETAIL_CONSUM,
             start=local_now() - timedelta(days=7),
             end=local_now(),
             intervals=[("08:00", "12:00")],
-            prices={"standard": {"price": 0.18}, "offpeak": {"price": 0.1641}},
+            prices={
+                "standard": {"price": 0.18},
+                "offpeak": {"price": 0.1641},
+                "subscription": 15.65,
+            },
         )
         await api.async_update()
 

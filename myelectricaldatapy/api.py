@@ -26,12 +26,13 @@ from .types import (
     EcowattDay,
     EcowattMapping,
     EcowattResponse,
+    EnergyOffer,
+    EnergyProvider,
     IdentityResponse,
     Prices,
     Service,
     TempoDays,
     TempoMapping,
-    TempoPrice,
     TempoResponse,
     UsagePoint,
 )
@@ -79,6 +80,20 @@ def _validate[ModelT: BaseModel](model: type[ModelT], raw: Any) -> ModelT:
         raise PayloadError(
             f"Unexpected {model.__name__} payload from MyElectricalData: {error}"
         ) from error
+
+
+def _validate_items[ModelT: BaseModel](model: type[ModelT], raw: Any) -> list[ModelT]:
+    """Validate each item of a list payload, skipping (and logging) invalid ones.
+
+    One malformed entry of a catalogue must not hide all the others.
+    """
+    items: list[ModelT] = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            items.append(model.model_validate(item))
+        except ValidationError as error:
+            logger.debug("Skipping unexpected %s: %s (%s)", model.__name__, item, error)
+    return items
 
 
 class Enedis:
@@ -278,58 +293,121 @@ class Enedis:
             red=max(TEMPO_RED_DAYS - colors.count("red"), 0),
         )
 
-    async def async_get_tempo_prices(self, provider: str = "EDF") -> Prices | None:
+    async def async_get_providers(self) -> list[EnergyProvider]:
+        """Return the energy providers of the MyElectricalData offers catalogue."""
+        raw = await self.async_request(path="/energy/providers")
+        return _validate_items(EnergyProvider, raw)
+
+    async def async_get_provider(self, provider: str) -> EnergyProvider | None:
+        """Return the provider whose name (case ignored) or id is ``provider``."""
+        return next(
+            (
+                item
+                for item in await self.async_get_providers()
+                if provider in (item.id, item.name)
+                or item.name.lower() == provider.lower()
+            ),
+            None,
+        )
+
+    async def async_get_offers(
+        self,
+        provider: str | None = None,
+        offer_type: str | None = None,
+        power_kva: int | None = None,
+        name: str | None = None,
+        include_history: bool = False,
+    ) -> list[EnergyOffer]:
+        """Return the offers of the catalogue, optionally filtered.
+
+        provider: provider name (case ignored) or id; all providers if None.
+        offer_type: ``BASE``, ``HC_HP``, ``TEMPO``, ``BASE_WEEKEND``...
+        power_kva: subscribed power, the subscription price depends on it.
+        name: offer name, case ignored (``"Tarif Bleu"``).
+        include_history: also return expired offers (inactive ones otherwise
+            filtered out).
+        """
+        params: dict[str, str] = {}
+        if provider is not None:
+            if (found := await self.async_get_provider(provider)) is None:
+                logger.debug("Energy provider %s not found", provider)
+                return []
+            params["provider_id"] = found.id
+        if include_history:
+            params["include_history"] = "true"
+
+        raw = await self.async_request(path="/energy/offers", params=params)
+        return [
+            offer
+            for offer in _validate_items(EnergyOffer, raw)
+            if (include_history or offer.is_active)
+            and (offer_type is None or offer.offer_type == offer_type.upper())
+            and (power_kva is None or offer.power_kva == power_kva)
+            and (name is None or (offer.name or "").lower() == name.lower())
+        ]
+
+    async def async_get_offer(self, offer_id: str) -> EnergyOffer | None:
+        """Return the offer of the catalogue with the id ``offer_id``.
+
+        Looked up among the current offers first, then in the history (much
+        larger) for an offer that is no longer sold.
+        """
+        for include_history in (False, True):
+            offers = await self.async_get_offers(include_history=include_history)
+            if offer := next((item for item in offers if item.id == offer_id), None):
+                return offer
+        return None
+
+    async def async_get_selected_offer(self, pdl: str) -> EnergyOffer | None:
+        """Return the offer selected for ``pdl`` on the MyElectricalData account.
+
+        ``None`` when no offer is selected or it is not in the catalogue.
+        """
+        pdls = self._pdls if self._pdls is not None else await self.async_get_pdls()
+        offer_id = next(
+            (
+                item.get("selected_offer_id")
+                for item in pdls
+                if item.get("usage_point_id") == pdl
+            ),
+            None,
+        )
+        if not offer_id:
+            return None
+        if (offer := await self.async_get_offer(offer_id)) is None:
+            logger.debug("Selected offer %s not found in the catalogue", offer_id)
+        return offer
+
+    async def async_get_offer_prices(
+        self,
+        provider: str,
+        offer_type: str,
+        power_kva: int | None = None,
+        name: str | None = None,
+    ) -> Prices | None:
+        """Return the prices of the first matching offer, see :meth:`async_get_offers`.
+
+        With ``power_kva`` the monthly subscription is included; without it
+        only the kWh prices are returned (the subscription depends on it).
+        """
+        for offer in await self.async_get_offers(provider, offer_type, power_kva, name):
+            if (prices := offer.to_prices()) is not None:
+                if power_kva is None:
+                    prices.subscription = None
+                return prices
+        logger.debug("No %s offer found for %s", offer_type, provider)
+        return None
+
+    async def async_get_tempo_prices(
+        self, provider: str = "EDF", power_kva: int | None = None
+    ) -> Prices | None:
         """Return Tempo prices as a :class:`Prices` model, one value per colour.
 
         Taken from the current Tempo offer of ``provider`` in the
         MyElectricalData offers catalogue (kWh prices do not depend on the
-        subscribed power).
+        subscribed power; the subscription is included with ``power_kva``).
         """
-        providers = await self.async_request(path="/energy/providers")
-        provider_id = next(
-            (
-                item.get("id")
-                for item in providers or []
-                if isinstance(item, dict)
-                and str(item.get("name", "")).lower() == provider.lower()
-            ),
-            None,
-        )
-        if provider_id is None:
-            logger.debug("Energy provider %s not found", provider)
-            return None
-        offers = await self.async_request(
-            path="/energy/offers", params={"provider_id": provider_id}
-        )
-        offer = next(
-            (
-                item
-                for item in offers or []
-                if isinstance(item, dict)
-                and item.get("offer_type") == "TEMPO"
-                and item.get("is_active", True)
-            ),
-            None,
-        )
-        if offer is None:
-            logger.debug("No Tempo offer found for %s", provider)
-            return None
-        try:
-            return Prices(
-                standard=TempoPrice(
-                    blue=float(offer["tempo_blue_hp"]),
-                    white=float(offer["tempo_white_hp"]),
-                    red=float(offer["tempo_red_hp"]),
-                ),
-                offpeak=TempoPrice(
-                    blue=float(offer["tempo_blue_hc"]),
-                    white=float(offer["tempo_white_hc"]),
-                    red=float(offer["tempo_red_hc"]),
-                ),
-            )
-        except (KeyError, TypeError, ValueError, ValidationError) as error:
-            logger.debug("Unexpected tempo offer payload: %s (%s)", offer, error)
-            return None
+        return await self.async_get_offer_prices(provider, "TEMPO", power_kva)
 
     async def async_get_ecowatt(
         self, start: dt | None = None, end: dt | None = None

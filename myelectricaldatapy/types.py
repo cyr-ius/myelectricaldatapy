@@ -18,7 +18,9 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Field,
     TypeAdapter,
+    ValidationError,
     model_validator,
 )
 
@@ -95,12 +97,18 @@ class TempoPrice(_InputModel):
 
 
 class Prices(BaseModel):
-    """Prices for the ``standard`` and ``offpeak`` intervals."""
+    """Prices for the ``standard`` and ``offpeak`` intervals.
+
+    ``subscription`` is the monthly subscription fee. It is spread over the
+    days of each calendar month and added to the price of every period, so a
+    full month adds exactly this amount to the cumulative price.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     standard: StandardPrice | TempoPrice
     offpeak: StandardPrice | TempoPrice | None = None
+    subscription: Annotated[float, Field(ge=0)] | None = None
 
     @model_validator(mode="after")
     def _consistent_format(self) -> "Prices":
@@ -264,6 +272,79 @@ class TempoDays(_ApiModel):
     red: int = 0
 
 
+class EnergyProvider(_ApiModel):
+    """Energy provider of the MyElectricalData offers catalogue."""
+
+    id: str
+    name: str
+    website: str | None = None
+    logo_url: str | None = None
+
+
+class EnergyOffer(_ApiModel):
+    """Offer of the MyElectricalData catalogue (prices are TTC).
+
+    ``subscription_price`` is the monthly fee in EUR, kWh prices are in
+    EUR/kWh. The gateway sends numbers as strings (``"15.86000"``).
+    """
+
+    id: str
+    provider_id: str | None = None
+    name: str | None = None
+    offer_type: str
+    power_kva: int | None = None
+    subscription_price: float | None = None
+    base_price: float | None = None
+    hc_price: float | None = None
+    hp_price: float | None = None
+    tempo_blue_hc: float | None = None
+    tempo_blue_hp: float | None = None
+    tempo_white_hc: float | None = None
+    tempo_white_hp: float | None = None
+    tempo_red_hc: float | None = None
+    tempo_red_hp: float | None = None
+    valid_from: str | None = None
+    valid_to: str | None = None
+    is_active: bool = True
+
+    def to_prices(self) -> "Prices | None":
+        """Return the offer as :class:`Prices`, with its monthly subscription.
+
+        Only ``BASE``, ``HC_HP`` and ``TEMPO`` offers map onto the price
+        model; other types (weekend, seasonal, EJP...) or an offer missing
+        one of its prices give ``None``.
+        """
+        standard: StandardPrice | TempoPrice
+        offpeak: StandardPrice | TempoPrice | None = None
+        try:
+            match self.offer_type:
+                case "BASE":
+                    standard = StandardPrice(price=self.base_price)  # type: ignore[arg-type]
+                case "HC_HP":
+                    standard = StandardPrice(price=self.hp_price)  # type: ignore[arg-type]
+                    offpeak = StandardPrice(price=self.hc_price)  # type: ignore[arg-type]
+                case "TEMPO":
+                    standard = TempoPrice(
+                        blue=self.tempo_blue_hp,  # type: ignore[arg-type]
+                        white=self.tempo_white_hp,  # type: ignore[arg-type]
+                        red=self.tempo_red_hp,  # type: ignore[arg-type]
+                    )
+                    offpeak = TempoPrice(
+                        blue=self.tempo_blue_hc,  # type: ignore[arg-type]
+                        white=self.tempo_white_hc,  # type: ignore[arg-type]
+                        red=self.tempo_red_hc,  # type: ignore[arg-type]
+                    )
+                case _:
+                    return None
+            return Prices(
+                standard=standard,
+                offpeak=offpeak,
+                subscription=self.subscription_price,
+            )
+        except ValidationError:
+            return None
+
+
 class Subscription(IntFlag):
     """Subscription."""
 
@@ -307,6 +388,8 @@ __all__ = [
     "EcowattMapping",
     "EcowattResponse",
     "EnergyCollect",
+    "EnergyOffer",
+    "EnergyProvider",
     "IdentityResponse",
     "IntervalReading",
     "IsoDate",
