@@ -105,22 +105,29 @@ def _date(value: Any) -> str | None:
     return value[:10] if isinstance(value, str) and len(value) >= 10 else None
 
 
+def _offpeak_strings(raw: Any) -> list[str]:
+    """Return the strings of ``raw``, looking into nested lists and mappings."""
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    if isinstance(raw, list | tuple):
+        return [text for item in raw for text in _offpeak_strings(item)]
+    return []
+
+
 def offpeak_hours_text(raw: Any) -> str | None:
     """Normalize off-peak hours to ``"HC (22H00-06H00;...)"``.
 
     Enedis gives a free-form string (``"HC (22H00-6H00)"``), sometimes a
     mapping with one string per period; the gateway PDL settings hold a list
-    (``["22:00-06:00"]``) or ``{"default": "22h30-06h30"}``. Unrecognized
+    (``["22:00-06:00"]``), ``{"default": "22h30-06h30"}`` or a mapping of
+    lists (``{"ranges": ["00:54-06:54", "14:24-16:24"]}``). Unrecognized
     strings are kept as is.
     """
     if not raw:
         return None
-    if isinstance(raw, dict):
-        values = [value for value in raw.values() if isinstance(value, str)]
-    elif isinstance(raw, list):
-        values = [value for value in raw if isinstance(value, str)]
-    else:
-        values = [raw] if isinstance(raw, str) else []
+    values = _offpeak_strings(raw)
     ranges: list[str] = []
     for value in values:
         wrapped = _HC_WRAPPER.search(value)

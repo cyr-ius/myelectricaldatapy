@@ -380,6 +380,26 @@ async def test_contract_offpeak_falls_back_to_pdl_settings(
     )
 
 
+async def test_contract_offpeak_from_pdl_ranges_mapping(api: Enedis) -> None:
+    """The gateway can wrap the PDL off-peak hours in ``{"ranges": [...]}``."""
+    api.async_request = _routes(
+        **{
+            f"/enedis/contract/{PDL}": {**CONTRACT_2026, "comptage": None},
+            "/pdl": [
+                {
+                    "usage_point_id": PDL,
+                    "offpeak_hours": {"ranges": ["00:54-06:54", "14:24-16:24"]},
+                }
+            ],
+        }
+    )
+
+    contract = await api.async_get_contract(PDL)
+
+    assert contract.offpeak_hours == "HC (00H54-06H54;14H24-16H24)"
+    assert api.offpeaks == [("00H54", "06H54"), ("14H24", "16H24")]
+
+
 @pytest.mark.parametrize(
     ("postal_code_city", "postal_code", "city"),
     [
