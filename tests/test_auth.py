@@ -210,3 +210,19 @@ async def test_partial_data_is_returned() -> None:
     assert await auth.async_request("/enedis/consumption/detail/1") == {
         "meter_reading": {}
     }
+
+
+@pytest.mark.parametrize(
+    ("base_url", "warned"),
+    [
+        ("http://gateway.example/api", True),
+        ("http://localhost:8000/api", False),
+        (URL, False),
+    ],
+)
+def test_clear_text_base_url_is_reported(
+    base_url: str, warned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sending the credentials in clear text over the network is reported."""
+    EnedisAuth(MagicMock(), CLIENT_ID, CLIENT_SECRET, base_url=base_url)
+    assert bool(caplog.records) is warned

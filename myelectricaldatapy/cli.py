@@ -157,7 +157,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--client-id", default=os.environ.get(ENV_CLIENT_ID))
-    parser.add_argument("--client-secret", default=os.environ.get(ENV_CLIENT_SECRET))
+    parser.add_argument(
+        "--client-secret",
+        default=os.environ.get(ENV_CLIENT_SECRET),
+        help=f"visible in the process list and shell history: prefer {ENV_CLIENT_SECRET}",
+    )
     parser.add_argument("--base-url", help="API base URL (default: production)")
     parser.add_argument(
         "--timeout", type=int, default=30, help="request timeout in seconds"

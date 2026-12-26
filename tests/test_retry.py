@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -317,3 +319,28 @@ async def test_network_error_maps_to_http_request_error() -> None:
     session.request = AsyncMock(side_effect=ClientConnectionError("down"))
     with pytest.raises(HttpRequestError):
         await _auth(session).async_get_token()
+
+
+async def test_out_of_range_delays_are_ignored() -> None:
+    """Absurd expiry and retry values never raise an OverflowError."""
+    assert ThrottlingError("x", "1e300").retry_after is None
+    assert ThrottlingError("x", "0001-01-01T00:00:00+05:00").retry_after is None
+
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": 10**30}).encode()).decode()
+    payload = {"access_token": f"h.{claims}.s", "expires_in": 10**30}
+    auth = _auth(_session(_response(payload)))
+    await auth.async_get_token()
+    assert auth.token_is_valid
+
+
+async def test_retry_log_masks_the_pdl(
+    sleep: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The usage point id is not written in full in the logs."""
+    auth = _auth(
+        _session(_response(TOKEN_PAYLOAD), _response({}, 503), _response(OK)),
+        max_retries=1,
+    )
+    await auth.async_request("/enedis/address/01234567890123")
+    assert "/enedis/address/***0123" in caplog.text
+    assert "01234567890123" not in caplog.text

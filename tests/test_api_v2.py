@@ -628,3 +628,23 @@ def test_data_collect_to_csv(tmp_path) -> None:
     path = tmp_path / "data.csv"
     assert data.to_csv(path) is None
     assert path.read_text() == text
+
+
+async def test_payload_errors_hide_personal_data(api: Enedis) -> None:
+    """A malformed payload never puts the received values in the exception."""
+    address = {"address": {"number_street_name": ["1 SECRET STREET"]}}
+    api.async_request = _routes(
+        **{
+            f"/enedis/address/{PDL}": address,
+            f"/enedis/contact/{PDL}": "1 SECRET STREET",
+            "/pdl": {"name": "1 SECRET STREET"},
+        }
+    )
+    for call in (
+        api.async_get_address(PDL),
+        api.async_get_contact(PDL),
+        api.async_get_pdls(),
+    ):
+        with pytest.raises(PayloadError) as error:
+            await call
+        assert "SECRET" not in f"{error.value} {error.value.__cause__}"

@@ -96,7 +96,7 @@ def _validate_items[ModelT: BaseModel](model: type[ModelT], raw: Any) -> list[Mo
         try:
             items.append(model.model_validate(item))
         except ValidationError as error:
-            logger.debug("Skipping unexpected %s: %s (%s)", model.__name__, item, error)
+            logger.debug("Skipping unexpected %s: %s", model.__name__, error)
     return items
 
 
@@ -192,7 +192,10 @@ class Enedis:
         """Return the delivery points (PDL) registered on the account."""
         data = await self.async_request(path="/pdl")
         if not isinstance(data, list):
-            raise PayloadError(f"Unexpected PDL list from MyElectricalData: {data}")
+            raise PayloadError(
+                "Unexpected PDL list from MyElectricalData: "
+                f"expected a list, got {type(data).__name__}"
+            )
         self._pdls = _validate_items(Pdl, data)
         return self._pdls
 
@@ -273,7 +276,8 @@ class Enedis:
             raw = _consumption_contract(raw)
         if not isinstance(raw, dict):
             raise PayloadError(
-                f"Unexpected contact payload from MyElectricalData: {raw}"
+                "Unexpected contact payload from MyElectricalData: "
+                f"expected a mapping, got {type(raw).__name__}"
             )
         return raw
 
