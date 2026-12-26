@@ -6,8 +6,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import json
 import logging
+import re
 import socket
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientResponseError, ClientSession
 
@@ -40,6 +42,17 @@ QUOTA_CODES = ("RATE_LIMIT_EXCEEDED", "ENEDIS_RATE_LIMITED")
 MIN_RETRY_WAIT = 1.0
 
 
+# Hosts reachable in clear text without leaving the machine.
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+_USAGE_POINT_ID = re.compile(r"\d{7,}(?=\d{4})")
+
+
+def _masked(path: str) -> str:
+    """Return ``path`` for the logs, with only the last 4 digits of a PDL."""
+    return _USAGE_POINT_ID.sub("***", path)
+
+
 async def _sleep(delay: float) -> None:
     """Wait ``delay`` seconds before a retry (patched in tests)."""
     await asyncio.sleep(delay)
@@ -57,8 +70,19 @@ def _jwt_expiry(token: str) -> datetime | None:
             base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         )
         return datetime.fromtimestamp(int(claims["exp"]), UTC)
-    except (IndexError, KeyError, TypeError, ValueError):
+    except (IndexError, KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
+
+
+def _token_expiry(token: str, expires_in: Any) -> datetime:
+    """Return when ``token`` expires: ``expires_in``, its ``exp`` claim or 1 hour."""
+    now = datetime.now(UTC)
+    try:
+        if (seconds := int(expires_in)) > 0:
+            return now + timedelta(seconds=seconds)
+    except (OverflowError, TypeError, ValueError):
+        pass
+    return _jwt_expiry(token) or now + timedelta(hours=1)
 
 
 def _error_detail(body: Any) -> Any:
@@ -122,6 +146,11 @@ class EnedisAuth:
         self.client_secret = client_secret
         self.timeout = timeout
         self.base_url = base_url.rstrip("/")
+        url = urlsplit(self.base_url)
+        if url.scheme == "http" and url.hostname not in LOCAL_HOSTS:
+            logger.warning(
+                "The API base URL uses http: the credentials are sent in clear text"
+            )
         self.access_token: str | None = None
         self.token_expires_at: datetime | None = None
         self.max_retries = max(int(max_retries), 0)
@@ -153,6 +182,8 @@ class EnedisAuth:
                     "client_secret": self.client_secret,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                # A 307/308 would send the client secret again, to any host.
+                allow_redirects=False,
             )
             if not isinstance(payload, Mapping) or not payload.get("access_token"):
                 raise AuthenticationError(
@@ -160,18 +191,9 @@ class EnedisAuth:
                 )
 
             self.access_token = str(payload["access_token"])
-            try:
-                expires_in = int(payload.get("expires_in", 0))
-            except (TypeError, ValueError):
-                expires_in = 0
-            if expires_in > 0:
-                self.token_expires_at = datetime.now(UTC) + timedelta(
-                    seconds=expires_in
-                )
-            else:
-                self.token_expires_at = _jwt_expiry(self.access_token) or (
-                    datetime.now(UTC) + timedelta(hours=1)
-                )
+            self.token_expires_at = _token_expiry(
+                self.access_token, payload.get("expires_in")
+            )
             return self.access_token
 
     async def async_request(self, path: str, method: str = "get", **kwargs: Any) -> Any:
@@ -193,7 +215,7 @@ class EnedisAuth:
                 logger.warning(
                     "%s on %s (%s), retry %s/%s in %.1fs",
                     type(error).__name__,
-                    path,
+                    _masked(path),
                     error,
                     retry,
                     self.max_retries,
@@ -258,13 +280,22 @@ class EnedisAuth:
         try:
             async with asyncio.timeout(self.timeout):
                 logger.debug(
-                    "Request: %s (%s) - %s", path, method, kwargs.get("params")
+                    "Request: %s (%s) - %s",
+                    _masked(path),
+                    method,
+                    kwargs.get("params"),
                 )
                 response = await self.session.request(
                     method, f"{self.base_url}{path}", **kwargs
                 )
                 contents = await response.read()
                 response.raise_for_status()
+                if not kwargs.get("allow_redirects", True) and response.status >= 300:
+                    raise EnedisException(
+                        "Unexpected redirection from MyElectricalData, "
+                        "check the API base URL.",
+                        status=response.status,
+                    )
         except TimeoutError as error:
             raise TimeoutExceededError(
                 "Timeout occurred while connecting to MyElectricalData."

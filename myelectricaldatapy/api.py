@@ -3,6 +3,7 @@
 from collections.abc import Generator
 from datetime import UTC, date, datetime as dt, timedelta
 import logging
+import re
 from types import TracebackType
 from typing import Any, Self
 
@@ -72,6 +73,17 @@ TEMPO_WHITE_DAYS = 43
 TEMPO_RED_DAYS = 22
 
 
+def _pdl_path(template: str, pdl: str) -> str:
+    """Return the path of ``pdl``, refusing anything but digits.
+
+    Other characters (``../``, ``?``, ``#``) would reach another API route
+    with the token of the account.
+    """
+    if not re.fullmatch(r"[0-9]+", str(pdl)):
+        raise EnedisException("Invalid PDL: only digits are expected.")
+    return template.format(pdl=pdl)
+
+
 def _validate[ModelT: BaseModel](model: type[ModelT], raw: Any) -> ModelT:
     """Validate ``raw`` against ``model``, wrapping schema errors.
 
@@ -96,7 +108,7 @@ def _validate_items[ModelT: BaseModel](model: type[ModelT], raw: Any) -> list[Mo
         try:
             items.append(model.model_validate(item))
         except ValidationError as error:
-            logger.debug("Skipping unexpected %s: %s (%s)", model.__name__, item, error)
+            logger.debug("Skipping unexpected %s: %s", model.__name__, error)
     return items
 
 
@@ -180,19 +192,23 @@ class Enedis:
             return (await self.async_valid_access(pdl)).model_dump()
         if (template := SERVICE_PATHS.get(service)) is None:
             raise EnedisException(f"Unknown service: {service}")
+        path = _pdl_path(template, pdl)
 
         self.last_access = local_now()
         params: dict[str, str] = {"use_cache": "true" if use_cache else "false"}
         if start and end:
             params["start"] = start.strftime("%Y-%m-%d")
             params["end"] = end.strftime("%Y-%m-%d")
-        return await self.async_request(path=template.format(pdl=pdl), params=params)
+        return await self.async_request(path=path, params=params)
 
     async def async_get_pdls(self) -> list[Pdl]:
         """Return the delivery points (PDL) registered on the account."""
         data = await self.async_request(path="/pdl")
         if not isinstance(data, list):
-            raise PayloadError(f"Unexpected PDL list from MyElectricalData: {data}")
+            raise PayloadError(
+                "Unexpected PDL list from MyElectricalData: "
+                f"expected a list, got {type(data).__name__}"
+            )
         self._pdls = _validate_items(Pdl, data)
         return self._pdls
 
@@ -273,7 +289,8 @@ class Enedis:
             raw = _consumption_contract(raw)
         if not isinstance(raw, dict):
             raise PayloadError(
-                f"Unexpected contact payload from MyElectricalData: {raw}"
+                "Unexpected contact payload from MyElectricalData: "
+                f"expected a mapping, got {type(raw).__name__}"
             )
         return raw
 
@@ -601,10 +618,11 @@ class Enedis:
         caches each day. When it hits a quota midway it still answers with the
         days it has (``PARTIAL_DATA``).
         """
+        path = _pdl_path(DETAIL_BATCH_PATHS[service], pdl)
         self.last_access = local_now()
         try:
             raw = await self.async_request(
-                path=DETAIL_BATCH_PATHS[service].format(pdl=pdl),
+                path=path,
                 params={
                     "start": start.strftime("%Y-%m-%d"),
                     "end": end.strftime("%Y-%m-%d"),

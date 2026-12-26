@@ -92,7 +92,10 @@ class ThrottlingError(LimitReached):
         else:
             if not math.isfinite(seconds):
                 return None
-            return self.created_at + timedelta(seconds=max(seconds, 0.0))
+            try:
+                return self.created_at + timedelta(seconds=max(seconds, 0.0))
+            except OverflowError:
+                return None
         try:
             when = datetime.fromisoformat(text)
         except ValueError:
@@ -102,7 +105,10 @@ class ThrottlingError(LimitReached):
                 return None
         if when.tzinfo is None:
             return when.replace(tzinfo=UTC)
-        return when.astimezone(UTC)
+        try:
+            return when.astimezone(UTC)
+        except OverflowError:
+            return None
 
     @property
     def retry_after(self) -> float | None:

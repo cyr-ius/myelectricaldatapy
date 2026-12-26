@@ -89,10 +89,11 @@ class _ApiModel(BaseModel):
     """Base for models parsed from an API response.
 
     ``extra="allow"`` keeps unknown keys instead of raising, so an upstream
-    schema change adding fields does not break parsing.
+    schema change adding fields does not break parsing. Validation errors do not
+    show the received values: they may be personal data (address, identity).
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
 
 class _InputModel(BaseModel):

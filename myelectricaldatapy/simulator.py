@@ -345,7 +345,7 @@ async def async_compare_offers(
 
     readings = await api.async_get_details_consumption(pdl, start, end)
     if readings is None:
-        logger.debug("No load curve for %s, using the daily consumption", pdl)
+        logger.debug("No load curve, using the daily consumption")
         readings = await api.async_get_daily_consumption(pdl, start, end)
 
     types = {kind.upper() for kind in offer_types} if offer_types else None

@@ -628,3 +628,35 @@ def test_data_collect_to_csv(tmp_path) -> None:
     path = tmp_path / "data.csv"
     assert data.to_csv(path) is None
     assert path.read_text() == text
+
+
+async def test_payload_errors_hide_personal_data(api: Enedis) -> None:
+    """A malformed payload never puts the received values in the exception."""
+    address = {"address": {"number_street_name": ["1 SECRET STREET"]}}
+    api.async_request = _routes(
+        **{
+            f"/enedis/address/{PDL}": address,
+            f"/enedis/contact/{PDL}": "1 SECRET STREET",
+            "/pdl": {"name": "1 SECRET STREET"},
+        }
+    )
+    for call in (
+        api.async_get_address(PDL),
+        api.async_get_contact(PDL),
+        api.async_get_pdls(),
+    ):
+        with pytest.raises(PayloadError) as error:
+            await call
+        assert "SECRET" not in f"{error.value} {error.value.__cause__}"
+
+
+@pytest.mark.parametrize("pdl", ["../../accounts/usage-stats?x=", "123#", "", "123\n"])
+async def test_pdl_cannot_change_the_api_route(api: Enedis, pdl: str) -> None:
+    """A PDL that is not made of digits is refused before any request."""
+    api.async_request = AsyncMock()
+    day = dt(2026, 12, 1)
+    with pytest.raises(EnedisException):
+        await api.async_get_address(pdl)
+    with pytest.raises(EnedisException):
+        await api.async_get_details_consumption(pdl, day, day)
+    api.async_request.assert_not_awaited()
