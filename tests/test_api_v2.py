@@ -648,3 +648,15 @@ async def test_payload_errors_hide_personal_data(api: Enedis) -> None:
         with pytest.raises(PayloadError) as error:
             await call
         assert "SECRET" not in f"{error.value} {error.value.__cause__}"
+
+
+@pytest.mark.parametrize("pdl", ["../../accounts/usage-stats?x=", "123#", "", "123\n"])
+async def test_pdl_cannot_change_the_api_route(api: Enedis, pdl: str) -> None:
+    """A PDL that is not made of digits is refused before any request."""
+    api.async_request = AsyncMock()
+    day = dt(2026, 12, 1)
+    with pytest.raises(EnedisException):
+        await api.async_get_address(pdl)
+    with pytest.raises(EnedisException):
+        await api.async_get_details_consumption(pdl, day, day)
+    api.async_request.assert_not_awaited()

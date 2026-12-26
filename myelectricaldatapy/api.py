@@ -3,6 +3,7 @@
 from collections.abc import Generator
 from datetime import UTC, date, datetime as dt, timedelta
 import logging
+import re
 from types import TracebackType
 from typing import Any, Self
 
@@ -70,6 +71,17 @@ ECOWATT_MAX_DAYS = 365
 # Tempo days granted per season (1 September -> 31 August); blue gets the rest.
 TEMPO_WHITE_DAYS = 43
 TEMPO_RED_DAYS = 22
+
+
+def _pdl_path(template: str, pdl: str) -> str:
+    """Return the path of ``pdl``, refusing anything but digits.
+
+    Other characters (``../``, ``?``, ``#``) would reach another API route
+    with the token of the account.
+    """
+    if not re.fullmatch(r"[0-9]+", str(pdl)):
+        raise EnedisException("Invalid PDL: only digits are expected.")
+    return template.format(pdl=pdl)
 
 
 def _validate[ModelT: BaseModel](model: type[ModelT], raw: Any) -> ModelT:
@@ -180,13 +192,14 @@ class Enedis:
             return (await self.async_valid_access(pdl)).model_dump()
         if (template := SERVICE_PATHS.get(service)) is None:
             raise EnedisException(f"Unknown service: {service}")
+        path = _pdl_path(template, pdl)
 
         self.last_access = local_now()
         params: dict[str, str] = {"use_cache": "true" if use_cache else "false"}
         if start and end:
             params["start"] = start.strftime("%Y-%m-%d")
             params["end"] = end.strftime("%Y-%m-%d")
-        return await self.async_request(path=template.format(pdl=pdl), params=params)
+        return await self.async_request(path=path, params=params)
 
     async def async_get_pdls(self) -> list[Pdl]:
         """Return the delivery points (PDL) registered on the account."""
@@ -605,10 +618,11 @@ class Enedis:
         caches each day. When it hits a quota midway it still answers with the
         days it has (``PARTIAL_DATA``).
         """
+        path = _pdl_path(DETAIL_BATCH_PATHS[service], pdl)
         self.last_access = local_now()
         try:
             raw = await self.async_request(
-                path=DETAIL_BATCH_PATHS[service].format(pdl=pdl),
+                path=path,
                 params={
                     "start": start.strftime("%Y-%m-%d"),
                     "end": end.strftime("%Y-%m-%d"),

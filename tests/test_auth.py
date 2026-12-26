@@ -34,6 +34,7 @@ def _response(
     """Return a mocked aiohttp response carrying ``payload``."""
     body = json.dumps(payload).encode()
     response = MagicMock()
+    response.status = status
     response.read = AsyncMock(return_value=body)
     response.headers = {"Content-Type": "application/json"}
     response.json = AsyncMock(return_value=payload)
@@ -210,6 +211,16 @@ async def test_partial_data_is_returned() -> None:
     assert await auth.async_request("/enedis/consumption/detail/1") == {
         "meter_reading": {}
     }
+
+
+async def test_client_secret_does_not_follow_a_redirection() -> None:
+    """A redirected token request fails instead of sending the secret again."""
+    session = _session(_response({}, 307))
+    with pytest.raises(EnedisException) as error:
+        await _auth(session).async_get_token()
+    assert error.value.status == 307
+    session.request.assert_awaited_once()
+    assert session.request.await_args.kwargs["allow_redirects"] is False
 
 
 @pytest.mark.parametrize(

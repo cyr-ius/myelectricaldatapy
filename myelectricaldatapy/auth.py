@@ -182,6 +182,8 @@ class EnedisAuth:
                     "client_secret": self.client_secret,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                # A 307/308 would send the client secret again, to any host.
+                allow_redirects=False,
             )
             if not isinstance(payload, Mapping) or not payload.get("access_token"):
                 raise AuthenticationError(
@@ -288,6 +290,12 @@ class EnedisAuth:
                 )
                 contents = await response.read()
                 response.raise_for_status()
+                if not kwargs.get("allow_redirects", True) and response.status >= 300:
+                    raise EnedisException(
+                        "Unexpected redirection from MyElectricalData, "
+                        "check the API base URL.",
+                        status=response.status,
+                    )
         except TimeoutError as error:
             raise TimeoutExceededError(
                 "Timeout occurred while connecting to MyElectricalData."
